@@ -2800,6 +2800,48 @@ try {
       await page.close()
     }
   })
+  await testCase('p79-recursion-note-error-step', async () => {
+    // P79: a recursion stepped through that ends in a RecursionError has
+    // «Rekursion zu tief» at the end of the innermost failing line of the
+    // visualizer's own error step, in every view; no other error has it.
+    const label = 'the error step: «Rekursion zu tief»'
+    const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const frame = page.frameLocator('#embed')
+    const notes = () => frame.locator('.visualizer-view > .visualizer-canvas .visual-error-line-note').evaluateAll((all) => all.map((note) => {
+      const line = note.closest('.frame-line')
+      const box = line.getBoundingClientRect()
+      const rect = note.getBoundingClientRect()
+      return [note.innerText, line.classList.contains('visual-error-line'), line.querySelector('.visual-error-node') !== null, Math.abs(rect.top + rect.height / 2 - (box.top + box.height / 2)) < box.height / 2]
+    }))
+    try {
+      // Block 7 with countdown stepped through (unticked in the menu).
+      await visualize(page, frame, `def countdown(n):\n    return countdown(n - 1)\n\nstart = 5\ncountdown(start)\n`)
+      for (const view of ['Kasten', 'Ersetzung', 'Baum', 'Kasten mit Bäumen']) {
+        await showView(frame, view)
+        await last(frame)
+        assert.deepEqual(await notes(), [['Rekursion zu tief', true, true, true]], `countdown in «${view}»: the note at the failing line`)
+        assert.match(await frame.locator('.visualizer-view').innerText(), /Die Funktion ruft sich immer wieder selbst auf/, `countdown in «${view}»: the hint stays`)
+        await frame.getByRole('button', { name: 'Vorheriger Schritt' }).click()
+        assert.equal((await notes()).length, 0, `countdown in «${view}»: not before the error step`)
+      }
+      // Block 4, its error step: no note, with kehrwert marked or not.
+      for (const source of [`${mark}def kehrwert(x):\n    return 1 / x\n\ndef summe_kehrwerte(a, b):\n    return kehrwert(a) + kehrwert(b)\n\nprint(summe_kehrwerte(2, 0))\n`, `def kehrwert(x):\n    return 1 / x\n\ndef summe_kehrwerte(a, b):\n    return kehrwert(a) + kehrwert(b)\n\nprint(summe_kehrwerte(2, 0))\n`]) {
+        await visualize(page, frame, source)
+        for (const view of ['Kasten', 'Ersetzung', 'Baum', 'Kasten mit Bäumen']) {
+          await showView(frame, view)
+          await last(frame)
+          assert.match(await frame.locator('.visualizer-view').innerText(), /ZeroDivisionError/, `kehrwert in «${view}»: at the error`)
+          assert.equal((await notes()).length, 0, `kehrwert in «${view}»: no note`)
+        }
+      }
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+    await page.close()
+  })
   await testCase('p74b-output-leading-spaces', async () => {
     // P74 B (P59.2): a Run's output keeps its first line's leading spaces,
     // and the lines after it stay as printed. The run's final output

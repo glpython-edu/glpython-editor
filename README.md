@@ -294,7 +294,8 @@ hover over it, tap it or focus it, and a box opens over the code.
   values computed so far in place (`return 2 / 0 * fakultaet(n - 1)`). The
   innermost box has the failing part underlined and Python's message. For a
   `RecursionError` its failing line ends in **«Rekursion zu tief»**
-  (`visualizerRecursionTooDeep`).
+  (`visualizerRecursionTooDeep`), as does the failing line of the
+  visualizer's own error step for a recursion stepped through (P79).
 - **A deep stack** looks like deep recursion in «Kasten»: the three outer
   boxes, «… n weitere Aufrufe von f(…) …», then the innermost box. The open
   box scrolls itself to the innermost one.
