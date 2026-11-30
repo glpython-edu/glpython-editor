@@ -161,6 +161,23 @@ expect("a recursive function in one step failing at depth 4", frames(countdown),
 expect("a recursive function in one step: what it printed", countdown["trace"][-1]["oneStep"]["output"], [0, 8])
 nested = trace(MARK + "def aussen(x):\n    y = x * 2\n    return innen(y) + 1\n\n" + MARK + "def innen(x):\n    return 1 / x\n\naussen(0)\n")
 expect("a marked function failing in another marked one: both frames", frames(nested), [("aussen", {"x": "0", "y": "0"}, 4, 11, 19, ["=0"]), ("innen", {"x": "0"}, 8, 11, 16, ["=0"])])
+# P77: what each frame shows in place at the error, as the visualizer's own
+# steps would have put it there (node ids into the frame's source).
+def shown(result):
+    return [sorted(text for _, text in frame["substitutions"]) for frame in result["trace"][-1]["oneStep"]["frames"]]
+fakultaet = trace(MARK + "def fakultaet(n):\n    if n == 0:\n        return 1\n    return n / (n - 2) * fakultaet(n - 1)\n\nfakultaet(5)\n")
+expect("block 5: four frames, the last with n = 2", [frame["locals"] for frame in fakultaet["trace"][-1]["oneStep"]["frames"]], [{"n": "5"}, {"n": "4"}, {"n": "3"}, {"n": "2"}])
+expect("block 5: the values in place", shown(fakultaet), [
+    ["1.6666666666666667", "3", "4", "5", "5", "5", "5", "False"],
+    ["2", "2.0", "3", "4", "4", "4", "4", "False"],
+    ["1", "2", "3", "3", "3", "3", "3.0", "False"],
+    ["0", "2", "2", "2", "False"]])
+expect("block 4: x in place", shown(summe), [["0"]])
+loop = trace(MARK + "def f(xs):\n    for x in xs:\n        y = 1 / x\n    return y\n\nf([2, 1, 0])\n")
+expect("a loop in one step: its variable's annotation", [frame["annotations"] for frame in loop["trace"][-1]["oneStep"]["frames"]][0][0][1], "=0")
+expect("a loop in one step: only this round's values", sorted(text for _, text in loop["trace"][-1]["oneStep"]["frames"][0]["substitutions"]), ["0"])
+deep = trace(MARK + "def countdown(n):\n    return countdown(n - 1)\n\ncountdown(5)\n")
+expect("block 7: a RecursionError, every frame", (deep["errorMessage"].split(":")[0], len(deep["trace"][-1]["oneStep"]["frames"]) > 100), ("RecursionError", True))
 expect("stepped through: no frames of one step", "oneStep" in stepped["trace"][-1], False)
 caught = trace(MARK + "def f(x):\n    return 1 / x\n\ntry:\n    f(0)\nexcept ZeroDivisionError:\n    pass\nprint(1 / 0)\n")
 expect("an error caught after a call in one step: not the later error's", "oneStep" in caught["trace"][-1], False)

@@ -26,6 +26,10 @@ export type OneStepFrame = {
   funcDefPath: string
   paramAnnotations: Array<ParamAnnotation>
   locals: Record<string, string>
+  // What the frame shows in place at that moment (P77): [node id, value
+  // text], and its loop variables' annotations.
+  substitutions?: Array<[number, string]>
+  annotations?: Array<[number, string]>
   path: string
   nodeId: number
   line: number
@@ -1210,19 +1214,13 @@ export function hasEvaluationChain(trace: TraceStep[], ast: Record<string, AstFi
 // then the error step in the innermost frame. Frame ids from FIRST on, so
 // they can't be taken for the trace's own.
 export const ONE_STEP_FIRST_FRAME_ID = 1_000_000
-// Deeper stacks aren't drawn for now: that many boxes one inside the other
-// would make the page stop responding (see collapseDeepCallChain, which
-// starts shortening a chain of boxes at this depth). How a deep stack
-// should look is still to be decided.
-export const ONE_STEP_MAX_FRAMES = 7
 // Whether the step of a call evaluated in one step has anything to open.
 export function oneStepHasInside(step: TraceStep): boolean {
-  const frames = step.oneStep?.frames
-  return (frames !== undefined && frames.length > 0 && frames.length <= ONE_STEP_MAX_FRAMES) || step.oneStep?.output !== undefined
+  return (step.oneStep?.frames?.length ?? 0) > 0 || step.oneStep?.output !== undefined
 }
 export function oneStepFrameTrace(errorStep: TraceStep): TraceStep[] | null {
   const frames = errorStep.oneStep?.frames
-  if (!frames || frames.length === 0 || frames.length > ONE_STEP_MAX_FRAMES) return null
+  if (!frames || frames.length === 0) return null
   const base = { stdoutLen: 0, graphicsLen: 0, resetNodeIds: [], annotateNodeId: null, annotateText: null, argSources: [], closesFrameId: null, lookupName: null, lookupFrameId: null, valueText: null }
   const steps: TraceStep[] = frames.map((frame, index) => {
     const anchor = index === 0 ? errorStep : frames[index - 1]
@@ -1246,10 +1244,19 @@ export function oneStepFrameTrace(errorStep: TraceStep): TraceStep[] | null {
       paramAnnotations: frame.paramAnnotations,
     }
   })
+  // What each frame shows in place (P77): its values as eval steps, its
+  // loop variables as loop-iter steps, after all call-enter steps. On line
+  // 0, so no line reads as executed.
+  frames.forEach((frame, index) => {
+    const frameId = ONE_STEP_FIRST_FRAME_ID + index
+    const at = { ...base, path: frame.funcDefPath, func: frame.func, line: 0, endLine: 0, col: 0, endCol: 0, locals: {}, frameId, parentFrameId: null, funcDefNodeId: null, funcDefPath: null, paramAnnotations: [] }
+    for (const [nodeId, text] of frame.substitutions ?? []) steps.push({ ...at, step: steps.length, kind: 'eval', label: '', nodeId, valueText: text })
+    for (const [nodeId, text] of frame.annotations ?? []) steps.push({ ...at, step: steps.length, kind: 'loop-iter', label: '', nodeId, annotateNodeId: nodeId, annotateText: text })
+  })
   const innermost = frames[frames.length - 1]
   steps.push({
     ...base,
-    step: frames.length,
+    step: steps.length,
     path: innermost.path,
     func: innermost.func,
     line: innermost.line,

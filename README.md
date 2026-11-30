@@ -283,25 +283,35 @@ same call where it can. The choices hold until the page is reloaded, also for
 the next visualization; then the marks apply again. Steps as images use them
 too.
 
-**What happened inside (P76).** The step of such a call opens what it did,
-the way the footer's entries open a definition: hover over the call, tap it or
-focus it, and a box opens over the code. When the call failed, the step at
-the call opens the boxes of the calls from it down to the error, one inside
-the other as «Kasten» draws them, at the moment of the error. Each box has its
-variables, and the innermost one has the failing line and Python's message. A
-marked recursive function that fails four calls deep opens four boxes. The
-open box scrolls itself to the innermost one. When the call printed something,
-its step opens those lines too, below the boxes if there are any. A call that
-neither failed nor printed opens nothing, and nothing shows before it is
-opened. For now, a stack deeper than seven calls isn't drawn
-(`ONE_STEP_MAX_FRAMES`), because that many boxes one inside the other would
-make the page stop responding. How it should look is still open.
+**What happened inside (P76, P77).** A call evaluated in one step that failed
+or printed opens what it did, the way the footer's entries open a definition:
+hover over it, tap it or focus it, and a box opens over the code.
+- **Where it opens:** on every step that shows the call's value, and on the
+  error step.
+- **After an error:** the box shows the calls from that call down to the
+  error, one inside the other as «Kasten» draws them, at the moment of the
+  error. Each box has its variables and its line in that state, with the
+  values computed so far in place (`return 2 / 0 * fakultaet(n - 1)`). The
+  innermost box has the failing part underlined and Python's message.
+- **A deep stack** looks like deep recursion in «Kasten»: the three outer
+  boxes, «… n weitere Aufrufe von f(…) …», then the innermost box. The open
+  box scrolls itself to the innermost one.
+- **What it printed** follows under **«Wirkung»** (`visualizerEffect`) with
+  the label **«Ausgegeben:»** (`visualizerPrinted`), after the boxes if there
+  are any.
+- **Nothing to open:** a call that neither failed nor printed opens nothing,
+  and nothing shows before the box is opened.
 
-The runtime gives this as the step's `oneStep`: `output` is `[start, end)` in
-the trace's output, and `frames` (only on the error step) lists each frame's
-function, parameters, variables and failing node, outermost first.
-`oneStepFrameTrace` turns the frames into a trace of their own, which `Frame`
-draws.
+The runtime gives this as the step's `oneStep`.
+- `output` is `[start, end)` in the trace's output.
+- `frames` (only on the error step) lists, outermost first, each frame's:
+  - function, parameters, variables and failing node;
+  - `substitutions` and `annotations`, what its box shows in place.
+
+  The runtime keeps these in `_glpython_muted_states` while the body runs
+  muted.
+- `oneStepFrameTrace` turns the frames into a trace of their own, which
+  `Frame` draws.
 
 ### Lists and long values
 
