@@ -283,7 +283,7 @@ same call where it can. The choices hold until the page is reloaded, also for
 the next visualization; then the marks apply again. Steps as images use them
 too.
 
-**What happened inside (P76, P77).** A call evaluated in one step that failed
+**What happened inside (P76–P78).** A call evaluated in one step that failed
 or printed opens what it did, the way the footer's entries open a definition:
 hover over it, tap it or focus it, and a box opens over the code.
 - **Where it opens:** on every step that shows the call's value, and on the
@@ -292,13 +292,17 @@ hover over it, tap it or focus it, and a box opens over the code.
   error, one inside the other as «Kasten» draws them, at the moment of the
   error. Each box has its variables and its line in that state, with the
   values computed so far in place (`return 2 / 0 * fakultaet(n - 1)`). The
-  innermost box has the failing part underlined and Python's message.
+  innermost box has the failing part underlined and Python's message. For a
+  `RecursionError` its failing line ends in **«Rekursion zu tief»**
+  (`visualizerRecursionTooDeep`).
 - **A deep stack** looks like deep recursion in «Kasten»: the three outer
   boxes, «… n weitere Aufrufe von f(…) …», then the innermost box. The open
   box scrolls itself to the innermost one.
 - **What it printed** follows under **«Wirkung»** (`visualizerEffect`) with
   the label **«Ausgegeben:»** (`visualizerPrinted`), after the boxes if there
-  are any.
+  are any. With both, only the boxes scroll and «Wirkung» stays in sight
+  below them; where the box is too short for both, the boxes keep about the
+  failing line and «Wirkung» scrolls too.
 - **Nothing to open:** a call that neither failed nor printed opens nothing,
   and nothing shows before the box is opened.
 

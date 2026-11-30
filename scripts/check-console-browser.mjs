@@ -2412,6 +2412,32 @@ try {
       await page.close()
     }
   })
+  // The one-step cases' helpers (P76-P78).
+  const mark = '# Visualizer: in einem Schritt\n'
+  // Waits for the new program's code in the view (with or without the
+  // mark): two programs may have as many steps.
+  const visualize = async (page, frame, source) => {
+    await page.evaluate((source) => document.querySelector('#embed').contentWindow.postMessage({ type: 'glpython:visualize', version: 4, source, files: [{ path: 'main.py', source }], mainFile: 'main.py', mode: 'eval' }, location.origin), source)
+    const firstLine = source.split('\n').find((line) => line.startsWith('def '))
+    const lastLine = source.trimEnd().split('\n').at(-1)
+    for (let waited = 0; ; waited += 100) {
+      const text = await frame.locator('.visualizer-view > .visualizer-canvas').innerText({ timeout: 60000 }).catch(() => '')
+      const count = await frame.locator('.visualizer-step-count').innerText().catch(() => '')
+      if (text.includes(firstLine) && text.includes(lastLine) && text.includes(mark.trim()) === source.includes(mark) && count.includes('Vor der Ausführung')) break
+      if (waited > 60000) throw new Error(`not visualized: ${lastLine}`)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+  }
+  const peek = (frame) => frame.locator('#glp-one-step-peek')
+  const trigger = (frame) => frame.locator('.visualizer-view > .visualizer-canvas [data-one-step]').first()
+  const away = async (page, frame) => {
+    await page.mouse.move(0, 0)
+    await frame.locator('.visualizer-globals-peek').waitFor({ state: 'detached', timeout: 5000 })
+  }
+  const last = async (frame) => {
+    const button = frame.getByRole('button', { name: 'Letzter Schritt' })
+    if (await button.isEnabled()) await button.click()
+  }
   await testCase('p76-one-step-inside', async () => {
     // P76: the step of a call evaluated in one step opens what happened
     // inside, as the footer's entries open a definition (hover, tap, focus):
@@ -2419,7 +2445,6 @@ try {
     // moment of the error, one inside the other; what it printed. Nothing
     // shows until it is opened. And the menu's functions are indented
     // under «Schritt für Schritt».
-    const mark = '# Visualizer: in einem Schritt\n'
     const sources = {
       kehrwert: `${mark}def kehrwert(x):\n    return 1 / x\n\ndef summe_kehrwerte(a, b):\n    return kehrwert(a) + kehrwert(b)\n\nprint(summe_kehrwerte(2, 0))\n`,
       countdown: `${mark}def countdown(n):\n    return 10 / n + countdown(n - 1)\n\ncountdown(3)\n`,
@@ -2429,30 +2454,6 @@ try {
       fakultaet: `${mark}def fakultaet(n):\n    if n == 0:\n        return 1\n    return n / (n - 2) * fakultaet(n - 1)\n\nfakultaet(5)\n`,
       printing: `${mark}def melden(name):\n    print("Hallo", name)\n    print("Tschüss", name)\n\n${mark}def doppelt(x):\n    return 2 * x\n\nmelden("Ada")\ndoppelt(4)\n`,
       deep: `${mark}def countdown(n):\n    return countdown(n - 1)\n\nstart = 5\ncountdown(start)\n`,
-    }
-    // Waits for the new program's code in the view (with or without the
-    // mark): two programs may have as many steps.
-    const visualize = async (page, frame, source) => {
-      await page.evaluate((source) => document.querySelector('#embed').contentWindow.postMessage({ type: 'glpython:visualize', version: 4, source, files: [{ path: 'main.py', source }], mainFile: 'main.py', mode: 'eval' }, location.origin), source)
-      const firstLine = source.split('\n').find((line) => line.startsWith('def '))
-      const lastLine = source.trimEnd().split('\n').at(-1)
-      for (let waited = 0; ; waited += 100) {
-        const text = await frame.locator('.visualizer-view > .visualizer-canvas').innerText({ timeout: 60000 }).catch(() => '')
-        const count = await frame.locator('.visualizer-step-count').innerText().catch(() => '')
-        if (text.includes(firstLine) && text.includes(lastLine) && text.includes(mark.trim()) === source.includes(mark) && count.includes('Vor der Ausführung')) break
-        if (waited > 60000) throw new Error(`not visualized: ${lastLine}`)
-        await new Promise((resolve) => setTimeout(resolve, 100))
-      }
-    }
-    const peek = (frame) => frame.locator('#glp-one-step-peek')
-    const trigger = (frame) => frame.locator('.visualizer-view > .visualizer-canvas [data-one-step]').first()
-    const away = async (page, frame) => {
-      await page.mouse.move(0, 0)
-      await frame.locator('.visualizer-globals-peek').waitFor({ state: 'detached', timeout: 5000 })
-    }
-    const last = async (frame) => {
-      const button = frame.getByRole('button', { name: 'Letzter Schritt' })
-      if (await button.isEnabled()) await button.click()
     }
     // The boxes in the opened box: [function, variables, the failing line].
     const boxes = (frame) => peek(frame).locator('.frame-box').evaluateAll((all) => all.map((box) => [
@@ -2681,6 +2682,116 @@ try {
         await frame.locator('.visualizer-view > .visualizer-canvas').getByText('None', { exact: true }).tap()
         await peek(frame).waitFor({ timeout: 5000 })
         assert.equal(await peek(frame).innerText(), 'Wirkung\nAusgegeben:\nHallo Ada\nTschüss Ada', 'tapped on the last step')
+        console.log(`${label}: ok`)
+      } catch (error) {
+        failed += 1
+        console.error(`${label}: ${error.message}`)
+      }
+      await page.close()
+    }
+  })
+  await testCase('p78-one-step-effect-recursion', async () => {
+    // P78.1: a call in one step that printed and failed: its boxes scroll
+    // to the error, «Wirkung» stays below them, so one hover shows both.
+    // P78.2: «Rekursion zu tief» at the innermost line for a
+    // RecursionError, for no other error.
+    const sources = {
+      printing: `${mark}def f(x):\n    print("vorher")\n    return 1 / x\n\nf(0)\n`,
+      deepPrinting: `${mark}def f(n):\n    if n == 0:\n        print("am Ende")\n    return 1 / n + f(n - 1)\n\nf(6)\n`,
+      kehrwert: `${mark}def kehrwert(x):\n    return 1 / x\n\ndef summe_kehrwerte(a, b):\n    return kehrwert(a) + kehrwert(b)\n\nprint(summe_kehrwerte(2, 0))\n`,
+      deep: `${mark}def countdown(n):\n    return countdown(n - 1)\n\nstart = 5\ncountdown(start)\n`,
+    }
+    // The error's message and every line of «Wirkung» inside the box's
+    // visible area, the box itself not scrolled.
+    const bothShown = (frame, printed) => peek(frame).evaluate((box, printed) => {
+      const inside = (element, area) => { const rect = element.getBoundingClientRect(); const outer = area.getBoundingClientRect(); return rect.height > 0 && rect.top >= outer.top - 0.5 && rect.bottom <= outer.bottom + 0.5 }
+      const frames = box.querySelector('.visualizer-one-step-frames')
+      const effect = box.querySelector('.visualizer-one-step-effect')
+      return {
+        message: inside(box.querySelector('.frame-box--current .visual-error-message'), frames) && inside(box.querySelector('.frame-box--current .visual-error-message'), box),
+        effect: effect !== null && inside(effect, box) && effect.scrollHeight <= effect.clientHeight + 0.5,
+        text: effect?.innerText,
+        boxScrolled: box.scrollTop !== 0,
+        printed,
+      }
+    }, printed)
+    const check = async (frame, printed, where) => {
+      const shown = await bothShown(frame, printed)
+      assert.ok(shown.message, `${where}: the error in sight`)
+      assert.ok(shown.effect, `${where}: «Wirkung» in sight`)
+      assert.equal(shown.text, `Wirkung\nAusgegeben:\n${printed}`, `${where}: «Wirkung» and what was printed`)
+      assert.equal(shown.boxScrolled, false, `${where}: the box itself not scrolled`)
+    }
+    const deepPrinted = 'am Ende'
+    {
+      const label = 'one step: «Wirkung» stays in sight, hovering'
+      const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900')
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const frame = page.frameLocator('#embed')
+      try {
+        for (const [name, printed] of [['printing', 'vorher'], ['deepPrinting', deepPrinted]]) {
+          await visualize(page, frame, sources[name])
+          for (const view of ['Kasten', 'Ersetzung', 'Baum', 'Kasten mit Bäumen']) {
+            await showView(frame, view)
+            await last(frame)
+            await away(page, frame)
+            await trigger(frame).hover()
+            await peek(frame).waitFor({ timeout: 5000 })
+            await check(frame, printed, `${name} in «${view}»`)
+          }
+          await away(page, frame)
+        }
+        // The deep one needs the scrolling: its boxes are taller than their part.
+        await trigger(frame).hover()
+        await peek(frame).waitFor({ timeout: 5000 })
+        assert.ok(await peek(frame).locator('.visualizer-one-step-frames').evaluate((part) => part.scrollHeight > part.clientHeight && part.scrollTop > 0), 'the deep boxes scrolled within their part')
+        await away(page, frame)
+
+        // P78.2: block 7 has the note at the innermost line, in every view;
+        // block 4 (ZeroDivisionError) has none.
+        await visualize(page, frame, sources.deep)
+        for (const view of ['Kasten', 'Ersetzung', 'Baum', 'Kasten mit Bäumen']) {
+          await showView(frame, view)
+          await last(frame)
+          await away(page, frame)
+          await trigger(frame).hover()
+          await peek(frame).waitFor({ timeout: 5000 })
+          const notes = await peek(frame).locator('.visual-error-line-note').evaluateAll((all) => all.map((note) => [note.innerText, note.closest('.frame-line').classList.contains('visual-error-line'), note.closest('.frame-box').classList.contains('frame-box--current')]))
+          assert.deepEqual(notes, [['Rekursion zu tief', true, true]], `countdown in «${view}»: the note at the innermost line`)
+          assert.ok(await peek(frame).locator('.visual-error-line-note').evaluate((note) => { const rect = note.getBoundingClientRect(); const box = note.closest('#glp-one-step-peek').getBoundingClientRect(); return rect.left >= box.left && rect.right <= box.right && rect.top >= box.top && rect.bottom <= box.bottom }), `countdown in «${view}»: the note in sight`)
+        }
+        await away(page, frame)
+        await visualize(page, frame, sources.kehrwert)
+        await showView(frame, 'Kasten')
+        await last(frame)
+        await trigger(frame).hover()
+        await peek(frame).waitFor({ timeout: 5000 })
+        assert.equal(await peek(frame).locator('.visual-error-line-note').count(), 0, 'kehrwert: no note for a ZeroDivisionError')
+        assert.equal(await frame.locator('.visual-error-line-note').count(), 0, 'nor anywhere else')
+        await away(page, frame)
+        console.log(`${label}: ok`)
+      } catch (error) {
+        failed += 1
+        console.error(`${label}: ${error.message}`)
+      }
+      await page.close()
+    }
+    {
+      const label = 'one step: «Wirkung» stays in sight, tapping'
+      const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900', 760, origin, { viewport: { width: 820, height: 1180 }, hasTouch: true, isMobile: true })
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const frame = page.frameLocator('#embed')
+      try {
+        for (const [name, printed] of [['printing', 'vorher'], ['deepPrinting', deepPrinted]]) {
+          await visualize(page, frame, sources[name])
+          await showView(frame, 'Kasten')
+          await last(frame)
+          await trigger(frame).tap()
+          await peek(frame).waitFor({ timeout: 5000 })
+          await check(frame, printed, `${name}, tapped`)
+          await frame.locator('.visualizer-bar').tap({ position: { x: 5, y: 5 } })
+          await peek(frame).waitFor({ state: 'detached', timeout: 5000 })
+        }
         console.log(`${label}: ok`)
       } catch (error) {
         failed += 1

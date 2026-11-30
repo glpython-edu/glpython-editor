@@ -36,6 +36,7 @@
     "p70-chain-steps": 4,
     "p76-one-step-inside": 4,
     "steady-height": 4,
-    "trees-feature": 4
+    "trees-feature": 4,
+    "p78-one-step-effect-recursion": 1
   }
 }

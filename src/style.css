@@ -231,6 +231,10 @@
 .visualizer-one-step-peek .frame-box .frame-box { margin-left: 4px; }
 .visualizer-one-step-peek .frame-box--current > .frame-vars { position: static; }
 .visualizer-one-step-frames + .visualizer-one-step-effect { margin-top: 10px; }
+.visualizer-one-step-peek--split { display: flex; flex-direction: column; overflow: hidden; }
+.visualizer-one-step-peek--split > .visualizer-one-step-frames { flex: 0 1000 auto; min-height: 52px; overflow: auto; overscroll-behavior: contain; }
+/* «Wirkung» gives way only once the boxes are down to the failing line. */
+.visualizer-one-step-peek--split > .visualizer-one-step-effect { flex: 0 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .visualizer-one-step-heading { font: 600 13px/1.3 var(--glp-font-ui); }
 .visualizer-one-step-label { margin-top: 2px; color: var(--glp-text-muted); font: 12px/1.3 var(--glp-font-ui); }
 .visualizer-canvas { position: relative; }
@@ -366,6 +370,7 @@
 
 .visual-error-line { background: var(--glp-error-bg); }
 .visual-error-node { color: var(--glp-error) !important; background: var(--glp-error-bg); outline: 1.5px solid var(--glp-error); outline-offset: -1px; border-radius: var(--glp-radius); }
+.visual-error-line-note { margin-left: 2ch; color: var(--glp-error); font: 600 13px/1.5 var(--glp-font-ui); white-space: nowrap; }
 .visual-error-message { padding: 2px 8px 4px; color: var(--glp-error); font: 600 13px/1.5 var(--glp-font-code); white-space: pre-wrap; }
 .output-error { color: var(--glp-error); }
 
