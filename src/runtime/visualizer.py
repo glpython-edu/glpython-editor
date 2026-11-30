@@ -341,6 +341,12 @@ _GLPYTHON_ONE_STEP_MARK = "# Visualizer: in einem Schritt"
 # output stood when it started, so its step can show what it printed. Read
 # once by _eval_call, like _glpython_last_call_frame_id.
 _glpython_last_one_step = None
+# For each call running muted, innermost last (P77): what its box would show
+# in place by now - {node id: value text} as buildSubstitutionsUpTo keeps it
+# (a loop's new round resets its body), and the loop variables' annotations.
+# The frames of an error take it (_glpython_one_step_frame), so their lines
+# read as at the moment of the error.
+_glpython_muted_states = []
 _glpython_step_choices = {}
 
 def _glpython_set_step_choices(choices_json):
@@ -418,6 +424,17 @@ def _glpython_record(node, kind, label, value_text=None, func_name="<module>", e
   global _glpython_step_count
   if _glpython_muted and not force:
     _glpython_count_muted_work()
+    if _glpython_muted_states:
+      node_id = getattr(node, "_glpython_id", None)
+      if node_id is not None and node_id not in _glpython_suppress_substitution_ids:
+        substitutions, annotations = _glpython_muted_states[-1]
+        if reset_node_ids:
+          for reset_id in reset_node_ids:
+            substitutions.pop(reset_id, None)
+        if kind == "eval" and value_text is not None:
+          substitutions[node_id] = value_text
+        if kind == "loop-iter" and annotate_node_id is not None and annotate_text is not None:
+          annotations[annotate_node_id] = annotate_text
     return
   # `force` is only used for the final "error" step (see
   # _glpython_record_error), which must always be recorded - even for a
@@ -921,7 +938,7 @@ def _glpython_param_annotations(def_node, call_vars):
 # or in the innermost one the failing node). Recorded while the error
 # unwinds, so the values are those of that moment. Free of anything that
 # could fail again: a RecursionError lands here near the limit.
-def _glpython_one_step_frame(function, scope, entry_vars, site):
+def _glpython_one_step_frame(function, scope, entry_vars, site, state):
   global _glpython_muted
   node, path = site
   line, end_line, col, end_col = _glpython_pos(node)
@@ -942,6 +959,8 @@ def _glpython_one_step_frame(function, scope, entry_vars, site):
     "funcDefPath": function.def_path,
     "paramAnnotations": params,
     "locals": locals_,
+    "substitutions": [[node_id, text] for node_id, text in state[0].items()] if state else [],
+    "annotations": [[node_id, text] for node_id, text in state[1].items()] if state else [],
     "path": path,
     "nodeId": getattr(node, "_glpython_id", None),
     "line": line,
@@ -1057,6 +1076,10 @@ class _GlpythonFunction:
       _glpython_current_path = self.def_path
       if one_step:
         _glpython_muted += 1
+      state = None
+      if _glpython_muted:
+        state = ({}, {})
+        _glpython_muted_states.append(state)
       try:
         _glpython_exec_stmts(self.node.body, scope)
         return None
@@ -1073,7 +1096,7 @@ class _GlpythonFunction:
             site = error.__dict__.pop("_glpython_inner_site", None)
             frames = error.__dict__.setdefault("_glpython_inner_frames", [])
             if site is not None:
-              frames.append(_glpython_one_step_frame(self, scope, entry_vars, site))
+              frames.append(_glpython_one_step_frame(self, scope, entry_vars, site, state))
             if one_step:
               error.__dict__.pop("_glpython_site", None)
               del error.__dict__["_glpython_inner_frames"]
@@ -1082,6 +1105,8 @@ class _GlpythonFunction:
             pass
         raise
       finally:
+        if state is not None:
+          _glpython_muted_states.pop()
         if one_step:
           _glpython_muted -= 1
           _glpython_last_one_step = stdout_start
@@ -1928,6 +1953,7 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
   _glpython_trace_log = []
   _glpython_muted = 0
   _glpython_muted_work = 0
+  _glpython_muted_states.clear()
   _glpython_step_count = 0
   _glpython_pending_abbreviations.clear()
   _glpython_full_values.clear()
