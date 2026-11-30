@@ -180,6 +180,80 @@ export type TraceResult = {
   // The functions the traced file didn't define, by their panel text
   // ("function@parser.py#parse"): what they do, not how (P62).
   functions?: Record<string, ImportedFunction>
+  // The functions the traced program defines, in the order of their "def"s
+  // (a nested one or a method named with what is around it, "Baum.tiefe"),
+  // and whether the source marks it for one step (P75).
+  stepFunctions?: StepFunction[]
+}
+
+export type StepFunction = { name: string; marked: boolean }
+
+// Where a step is, in terms that survive tracing the program again with
+// other functions evaluated in one step (P75): its frame as the chain of
+// calls leading to it (each call by its function, its call site and which
+// of that function's calls from that site it is in the frame around it),
+// and the step within that frame by its node, kind and occurrence.
+export type StepPosition = { calls: string[]; nodeId: number; kind: TraceStepKind; occurrence: number; last: boolean }
+
+function framePaths(trace: TraceStep[]): Map<number, string[]> {
+  const paths = new Map<number, string[]>([[0, []]])
+  const counts = new Map<string, number>()
+  for (const step of trace) {
+    if (step.kind !== 'call-enter') continue
+    const parent = paths.get(step.parentFrameId ?? 0) ?? []
+    const site = `${parent.join('/')}|${step.func}@${step.nodeId}`
+    const count = counts.get(site) ?? 0
+    counts.set(site, count + 1)
+    paths.set(step.frameId, [...parent, `${step.func}@${step.nodeId}#${count}`])
+  }
+  return paths
+}
+
+export function stepPosition(trace: TraceStep[], stepNumber: number): StepPosition | null {
+  const index = trace.findIndex((step) => step.step === stepNumber)
+  if (index === -1) return null
+  const step = trace[index]
+  const occurrence = trace.slice(0, index).filter((other) => other.frameId === step.frameId && other.nodeId === step.nodeId && other.kind === step.kind).length
+  return { calls: framePaths(trace).get(step.frameId) ?? [], nodeId: step.nodeId, kind: step.kind, occurrence, last: index === trace.length - 1 }
+}
+
+// The step of a new trace closest to `position`: the same step if its frame
+// is still there; else, in the deepest frame of the chain still there, the
+// step that evaluates the call now taken in one step; else that frame's
+// start. The last step stays the last.
+export function stepAtPosition(trace: TraceStep[], position: StepPosition): number | null {
+  if (trace.length === 0) return null
+  const byPath = new Map([...framePaths(trace)].map(([frameId, path]) => [path.join('/'), frameId]))
+  let depth = position.calls.length
+  while (depth > 0 && !byPath.has(position.calls.slice(0, depth).join('/'))) depth -= 1
+  const frameId = byPath.get(position.calls.slice(0, depth).join('/')) ?? 0
+  const inFrame = trace.filter((step) => step.frameId === frameId)
+  const start = trace.find((step) => step.kind === 'call-enter' && step.frameId === frameId) ?? trace[0]
+  if (depth === position.calls.length) {
+    const same = inFrame.filter((step) => step.nodeId === position.nodeId && step.kind === position.kind)
+    const found = same[position.occurrence]
+    if (found) return found.step
+    if (position.last) return trace[trace.length - 1].step
+    return (same[same.length - 1] ?? start).step
+  }
+  const match = /@(-?\d+)#(\d+)$/.exec(position.calls[depth])
+  if (match) {
+    const evaluations = inFrame.filter((step) => step.kind === 'eval' && step.nodeId === Number(match[1]))
+    const found = evaluations[Number(match[2])] ?? evaluations[evaluations.length - 1]
+    if (found) return found.step
+  }
+  return start.step
+}
+
+// The index in a mode's steps that shows trace step `stepNumber`: that step,
+// or the last one before it the mode shows.
+export function indexShowingStep(steps: TraceStep[], stepNumber: number): number {
+  let found = -1
+  for (let index = 0; index < steps.length; index += 1) {
+    if (steps[index].step === stepNumber && !steps[index].treePhase) return index
+    if (steps[index].step <= stepNumber) found = index
+  }
+  return found
 }
 
 // A function imported from a library, another file or the standard library:

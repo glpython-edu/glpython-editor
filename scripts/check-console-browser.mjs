@@ -96,7 +96,9 @@ let failed = 0
 // "--list" nothing runs: each part's cases are printed.
 //   npm run test:console -- --shard 2/4
 //   npm run test:console -- --list --shard 1/4   (the count is what counts)
+// "--case name" runs that case only (and the warm-up), for working on it.
 const args = process.argv.slice(2)
+const onlyCase = args.includes('--case') ? args[args.indexOf('--case') + 1] : null
 const listOnly = args.includes('--list')
 const shardArg = args.includes('--shard') ? args[args.indexOf('--shard') + 1] : args.find((arg) => arg.startsWith('--shard='))?.slice('--shard='.length)
 const shardMap = JSON.parse(await readFile(new URL('./console-shards.json', import.meta.url), 'utf8'))
@@ -120,7 +122,7 @@ const failures = []
 const testCase = async (name, run) => {
   if (caseNames.has(name)) throw new Error(`two cases named ${name}`)
   caseNames.add(name)
-  if (listOnly || (shard && shardOf(name) !== shard.index)) return
+  if (listOnly || (shard && shardOf(name) !== shard.index) || (onlyCase !== null && name !== onlyCase)) return
   const before = failed
   const started = Date.now()
   try {
@@ -2286,6 +2288,124 @@ try {
         failed += 1
         console.error(error.message)
         console.error('console:', JSON.stringify(await consoleText(frame).catch(() => '?')))
+      }
+      await page.close()
+    }
+  })
+  await testCase('p75-one-step-functions', async () => {
+    // P75: the program's functions marked "# Visualizer: in einem Schritt"
+    // directly above their "def" are evaluated in one step, as a library
+    // function: no box, its call one step to its value. «⋯ Optionen» lists
+    // the program's functions under «Schritt für Schritt», the marked ones
+    // unticked; ticking one brings its steps back, unticking one takes them
+    // away, and the step shown stays in the same call. Etappe 5, slide 5,
+    // in «Ersetzung» and «Kasten», with and without trees.
+    const mark = '# Visualizer: in einem Schritt\n'
+    const slide5 = 'from parser import ist_liste\n\ndef ist_ausgewertet(baum):\n    if ist_liste(baum):\n        return False\n    else:\n        return True\n\ndef operator_anwenden(op, x, y):\n    if op == "+":\n        return x + y\n    if op == "*":\n        return x * y\n\ndef auswerten(baum):\n    if ist_ausgewertet(baum):\n        return baum\n    return operator_anwenden(baum[0], auswerten(baum[1]), auswerten(baum[2]))\n\nauswerten([\'+\', 2, [\'*\', 3, 4]])\n'
+    const marked = slide5.replace('def ist_ausgewertet', `${mark}def ist_ausgewertet`).replace('def operator_anwenden', `${mark}def operator_anwenden`)
+    const parser = 'def ist_liste(x):\n    return isinstance(x, list)\n'
+    const visualize = async (page, frame, source) => {
+      const files = [{ path: 'main.py', source }, { path: 'parser.py', source: parser }]
+      // A new trace: its steps differ in number from the one shown.
+      const before = await frame.locator('.visualizer-scrubber').getAttribute('max', { timeout: 1000 }).catch(() => null)
+      await page.evaluate((files) => document.querySelector('#embed').contentWindow.postMessage({ type: 'glpython:visualize', version: 4, source: files[0].source, files, mainFile: 'main.py', mode: 'eval' }, location.origin), files)
+      await frame.locator(before === null ? '.visualizer-scrubber' : `.visualizer-scrubber:not([max="${before}"])`).waitFor({ timeout: 60000 })
+      await frame.locator('.visualizer-step-count').filter({ hasText: 'Vor der Ausführung' }).waitFor({ timeout: 60000 })
+    }
+    const steps = async (frame) => Number(await frame.locator('.visualizer-scrubber').getAttribute('max')) + 1
+    const menu = async (frame) => {
+      await frame.getByRole('button', { name: 'Optionen' }).click()
+      const group = frame.getByRole('group', { name: 'Schritt für Schritt' })
+      const entries = await group.getByRole('menuitemcheckbox').evaluateAll((items) => items.map((item) => [item.textContent, item.getAttribute('aria-checked') === 'true']))
+      await frame.getByRole('menuitemcheckbox', { name: 'Schritte animieren' }).press('Escape')
+      return entries
+    }
+    // Ticks or unticks a function and waits for the steps traced again.
+    const choose = async (frame, name, before) => {
+      await frame.getByRole('button', { name: 'Optionen' }).click()
+      await frame.getByRole('group', { name: 'Schritt für Schritt' }).getByRole('menuitemcheckbox', { name }).click()
+      await frame.getByRole('menuitemcheckbox', { name: 'Schritte animieren' }).press('Escape')
+      await frame.locator(`.visualizer-scrubber:not([max="${before - 1}"])`).waitFor({ timeout: 60000 })
+    }
+    const helperBoxes = (frame) => frame.locator(`${shown}:not(.frame-box--root)`).evaluateAll((boxes) => boxes.filter((box) => !box.textContent.includes('def auswerten')).length)
+    // The boxes drawn for the step, not the ghosts of boxes just closed.
+    const shown = '.visualizer-view > .visualizer-canvas .frame-box:not(.visual-closing-box-ghost .frame-box)'
+    const currentBaum = (frame) => frame.locator(`${shown}.frame-box--current > .frame-vars .locals-row[data-name="baum"]`).innerText()
+    const counts = {}
+    for (const view of ['Ersetzung', 'Kasten', 'Baum', 'Kasten mit Bäumen']) {
+      const label = `one step: slide 5 in «${view}»`
+      const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900')
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const frame = page.frameLocator('#embed')
+      try {
+        await visualize(page, frame, slide5)
+        await showView(frame, view)
+        const plain = await steps(frame)
+        assert.deepEqual(await menu(frame), [['ist_ausgewertet', true], ['operator_anwenden', true], ['auswerten', true]], 'unmarked: every function stepped through')
+        await visualize(page, frame, marked)
+        const oneStep = await steps(frame)
+        assert.deepEqual(await menu(frame), [['ist_ausgewertet', false], ['operator_anwenden', false], ['auswerten', true]], 'marked: the helpers unticked')
+        assert.ok(oneStep < plain, `fewer steps with the helpers in one step (${oneStep} of ${plain})`)
+        // No step shows a helper's box.
+        const next = frame.getByRole('button', { name: 'Nächster Schritt' })
+        let boxes = 0
+        for (;;) {
+          boxes += await helperBoxes(frame)
+          if (!(await next.isEnabled())) break
+          await next.click()
+        }
+        assert.equal(boxes, 0, 'no box of a helper')
+        // In the third call of auswerten (baum = ['*', 3, 4]), a few steps in:
+        // ticking ist_ausgewertet keeps that call.
+        await frame.getByRole('button', { name: 'Erster Schritt' }).click()
+        let guard = 0
+        while (!(await frame.locator(`${shown}.frame-box--current > .frame-vars .locals-row[data-name="baum"]`).count()) || await currentBaum(frame) !== "baum\n['*', 3, 4]") {
+          await next.click()
+          if ((guard += 1) > oneStep) throw new Error('never in the call with [\'*\', 3, 4]')
+        }
+        await next.click()
+        await next.click()
+        const baum = await currentBaum(frame)
+        const step = Number(await frame.locator('.visualizer-scrubber').getAttribute('value'))
+        await choose(frame, 'ist_ausgewertet', oneStep)
+        const ticked = await steps(frame)
+        assert.ok(ticked > oneStep, `ticked: its steps back (${ticked} of ${oneStep})`)
+        assert.equal(await currentBaum(frame), baum, 'ticked: still in the same call of auswerten')
+        assert.ok(Number(await frame.locator('.visualizer-scrubber').getAttribute('value')) > step, 'ticked: further on, by its steps')
+        await choose(frame, 'operator_anwenden', ticked)
+        assert.equal(await steps(frame), plain, 'both ticked: as without the marks')
+        assert.equal(await currentBaum(frame), baum, 'both ticked: still in the same call of auswerten')
+        // Unticking auswerten too: the whole call is one step.
+        await choose(frame, 'auswerten', plain)
+        const whole = await steps(frame)
+        // It was in the call: now at its one step, near the end.
+        assert.ok(Number(await frame.locator('.visualizer-scrubber').getAttribute('value')) >= whole - 2, 'auswerten in one step: at its step')
+        if (await frame.getByRole('button', { name: 'Letzter Schritt' }).isEnabled()) await frame.getByRole('button', { name: 'Letzter Schritt' }).click()
+        assert.equal(await frame.locator(`${shown}:not(.frame-box--root)`).count(), 0, 'auswerten in one step: no box')
+        counts[view] = [plain, oneStep, whole]
+        console.log(`${label}: ok (${plain} steps, with the helpers marked ${oneStep}, with auswerten too ${whole})`)
+      } catch (error) {
+        failed += 1
+        console.error(`${label}: ${error.message}`)
+      }
+      await page.close()
+    }
+    // An error in a function evaluated in one step: at its call.
+    {
+      const label = 'one step: an error at the call'
+      const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900')
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const frame = page.frameLocator('#embed')
+      try {
+        await visualize(page, frame, `${mark}def kehrwert(x):\n    return hilfe(x)\n\ndef hilfe(x):\n    return 1 / x\n\nprint(kehrwert(0))\n`)
+        await showView(frame, 'Kasten')
+        await frame.getByRole('button', { name: 'Letzter Schritt' }).click()
+        assert.equal(await frame.locator('.visual-error-message').first().innerText(), 'ZeroDivisionError: division by zero', 'the error')
+        assert.equal(await frame.locator(`${shown}:not(.frame-box--root)`).count(), 0, 'no box')
+        console.log(`${label}: ok`)
+      } catch (error) {
+        failed += 1
+        console.error(`${label}: ${error.message}`)
       }
       await page.close()
     }

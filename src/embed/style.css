@@ -166,6 +166,10 @@ body,
   font-size: 16px;
 }
 
+.embed-app--large .visualizer-options-heading {
+  font-size: 14px;
+}
+
 .embed-app--large .visualizer-bar svg {
   width: 20px;
   height: 20px;

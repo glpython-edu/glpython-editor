@@ -152,6 +152,8 @@ _glpython_full_values = []
 _glpython_full_value_index = {}
 
 def _glpython_note_abbreviation(shown, text, value):
+  if _glpython_muted:
+    return
   index = _glpython_full_value_index.get(text)
   if index is None:
     try:
@@ -239,6 +241,8 @@ _glpython_trees = []
 _glpython_tree_index = {}
 
 def _glpython_note_tree(shown, value):
+  if _glpython_muted:
+    return
   tree = _glpython_tree_of(value)
   if tree is None:
     return
@@ -322,6 +326,22 @@ _GLPYTHON_MAX_CALL_DEPTH = 200
 # not collapsed to its result "range(0, 3)", since it's the loop-iter step's
 # own annotation that communicates the current value instead).
 _glpython_suppress_substitution_ids = set()
+# Inside a call of a function evaluated in one step (P75): how many such
+# calls are running. Their bodies are interpreted as usual but record
+# nothing, so the call reads as a library function's: no pending step, no
+# box, only its value at the call site. `_glpython_muted_work` counts what
+# they would have recorded, so an endless loop in one still ends at a limit.
+_glpython_muted = 0
+_glpython_muted_work = 0
+_GLPYTHON_MAX_MUTED_WORK = 200 * _GLPYTHON_MAX_STEPS
+# The traced program's functions evaluated in one step: the menu's choices
+# ({qualified name: stepped through}) over the source's marks.
+_GLPYTHON_ONE_STEP_MARK = "# Visualizer: in einem Schritt"
+_glpython_step_choices = {}
+
+def _glpython_set_step_choices(choices_json):
+  global _glpython_step_choices
+  _glpython_step_choices = json.loads(choices_json) if choices_json else {}
 
 # Call-frame tracking, used to render a boxed "def foo(a=1):" frame at a
 # user-defined function's call site (instead of jumping the highlight to its
@@ -384,8 +404,17 @@ def _glpython_append_step(entry):
     _glpython_pending_trees.clear()
   _glpython_trace_log.append(entry)
 
+def _glpython_count_muted_work():
+  global _glpython_muted_work
+  _glpython_muted_work += 1
+  if _glpython_muted_work > _GLPYTHON_MAX_MUTED_WORK:
+    raise _GlpythonTraceLimit()
+
 def _glpython_record(node, kind, label, value_text=None, func_name="<module>", extra_locals=None, reset_node_ids=None, annotate_node_id=None, annotate_text=None, closes_frame_id=None, force=False, extra=None):
   global _glpython_step_count
+  if _glpython_muted and not force:
+    _glpython_count_muted_work()
+    return
   # `force` is only used for the final "error" step (see
   # _glpython_record_error), which must always be recorded - even for a
   # suppressed node or when the error struck right at the step limit.
@@ -443,6 +472,8 @@ def _glpython_record(node, kind, label, value_text=None, func_name="<module>", e
   _glpython_step_count += 1
 
 def _glpython_record_call_pending(call_node, name, scope):
+  if _glpython_muted:
+    return
   # Recorded right before a user-defined function call actually enters -
   # once its own function value *and* every argument have already been
   # resolved/substituted (so the call site reads e.g. "fact(2)", not
@@ -869,11 +900,15 @@ class _GlpythonFunction:
     return f"<function {self.__qualname__} at {hex(id(self))}>"
 
   def __call__(self, *args, **kwargs):
-    global _glpython_call_depth, _glpython_frame_id_counter, _glpython_pending_call_node, _glpython_last_call_frame_id, _glpython_last_call_return, _glpython_current_path
+    global _glpython_call_depth, _glpython_frame_id_counter, _glpython_pending_call_node, _glpython_last_call_frame_id, _glpython_last_call_return, _glpython_current_path, _glpython_muted
     # Consumed immediately, before anything else can overwrite it - see the
     # comment on _glpython_pending_call_node above.
     call_node = _glpython_pending_call_node
     _glpython_pending_call_node = None
+    # Evaluated in one step (P75), or called from one: no box of its own.
+    one_step = getattr(self.node, "_glpython_one_step", False) and not _glpython_muted
+    if one_step or _glpython_muted:
+      call_node = None
     _glpython_call_depth += 1
     if _glpython_call_depth > _GLPYTHON_MAX_CALL_DEPTH:
       _glpython_call_depth -= 1
@@ -965,13 +1000,26 @@ class _GlpythonFunction:
       # from main.py (the call-enter step above stays at the call site).
       caller_path = _glpython_current_path
       _glpython_current_path = self.def_path
+      if one_step:
+        _glpython_muted += 1
       try:
         _glpython_exec_stmts(self.node.body, scope)
         return None
       except _GlpythonReturn as ret:
         return_info = ret.info
         return ret.value
+      except BaseException as error:
+        # An error in a function evaluated in one step is the call's, as a
+        # library function's is: the call site tags it (_glpython_eval).
+        if one_step and not isinstance(error, _GLPYTHON_CONTROL_FLOW):
+          try:
+            error.__dict__.pop("_glpython_site", None)
+          except BaseException:
+            pass
+        raise
       finally:
+        if one_step:
+          _glpython_muted -= 1
         _glpython_current_path = caller_path
         _glpython_current_func_stack.pop()
         if call_node is not None:
@@ -1022,7 +1070,7 @@ def _eval_call(node, scope, suppress_none_result=False):
   # case where "which row does this name live in" is answerable at all -
   # an arbitrary callable expression like "funcs[0]()" has no single
   # locals-panel row to point an arrow at).
-  if isinstance(func, _GlpythonFunction) and isinstance(node.func, ast.Name):
+  if isinstance(func, _GlpythonFunction) and isinstance(node.func, ast.Name) and not getattr(func.node, "_glpython_one_step", False):
     _glpython_record_call_pending(node, node.func.id, scope)
   _glpython_pending_call_node = node
   _glpython_last_call_frame_id = None
@@ -1569,6 +1617,35 @@ def _glpython_preprocess(tree, source, counter):
         if (child_id := getattr(child, "_glpython_id", None)) is not None
       ]
 
+# The functions the traced program defines, for the menu's "Schritt für
+# Schritt" (P75): [{"name", "marked"}] in the order of their "def"s, named
+# with the classes and functions around them ("Baum.tiefe"). A function is
+# marked when the line directly above its "def" (or its first decorator) is
+# exactly _GLPYTHON_ONE_STEP_MARK; it then starts evaluated in one step, and
+# the menu's choices override that. Sets each def's _glpython_one_step.
+def _glpython_step_functions(tree, source):
+  lines = re.split(r"\r\n|\r|\n", source)
+  found = []
+  def visit(node, prefix):
+    for child in ast.iter_child_nodes(node):
+      if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        name = prefix + child.name
+        if not isinstance(child, ast.ClassDef):
+          first = min([child.lineno, *(d.lineno for d in child.decorator_list)])
+          marked = first >= 2 and lines[first - 2].strip() == _GLPYTHON_ONE_STEP_MARK
+          stepped = _glpython_step_choices.get(name, not marked)
+          child._glpython_one_step = stepped is False
+          found.append((child.lineno, child.col_offset, name, marked))
+        visit(child, name + ".")
+      else:
+        visit(child, prefix)
+  visit(tree, "")
+  result = []
+  for _, _, name, marked in sorted(found, key=lambda item: item[:2]):
+    if all(entry["name"] != name for entry in result):
+      result.append({"name": name, "marked": marked})
+  return result
+
 def _glpython_ast_to_dict(node):
   if isinstance(node, ast.AST):
     entry = {"id": node._glpython_id, "type": type(node).__name__, "summary": node._glpython_summary}
@@ -1685,7 +1762,7 @@ def _glpython_run_visual_repl(source, sources_json, main_path, namespace="repl")
   # A failing doctest example is traced against the definitions the Tests run
   # loaded (see doctests.py), a REPL input against the last Run's.
   values = _glpython_test_namespace if namespace == "test" else _glpython_replay_namespace if namespace == "replay" else _glpython_repl_namespace
-  return _glpython_trace_program(_GLPYTHON_REPL_PATH, sources, lambda scope, trees: _glpython_fill_scope_from_repl(scope, trees, main_path, values), report_value=namespace == "replay")
+  return _glpython_trace_program(_GLPYTHON_REPL_PATH, sources, lambda scope, trees: _glpython_fill_scope_from_repl(scope, trees, main_path, values), report_value=namespace == "replay", program_path=main_path)
 
 # Fills the traced module scope from the REPL namespace. Functions the last
 # Run defined at the top level of the file it ran are swapped for this
@@ -1763,12 +1840,14 @@ def _glpython_hidden_ranges(source, tree):
 
 # With report_value, a main file that is a single expression (a REPL input)
 # also reports its value as _glpython_repl does.
-def _glpython_trace_program(main_path, sources, fill_scope, report_value=False):
+def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, program_path=None):
   global _glpython_trace_log, _glpython_step_count, _glpython_stdout_len, _glpython_graphics_commands
   global _glpython_module_scope, _glpython_current_path, _glpython_current_func_stack, _glpython_call_depth
   global _glpython_frame_id_counter, _glpython_frame_stack, _glpython_pending_call_node, _glpython_last_call_frame_id
-  global _glpython_defining_file
+  global _glpython_defining_file, _glpython_muted, _glpython_muted_work
   _glpython_trace_log = []
+  _glpython_muted = 0
+  _glpython_muted_work = 0
   _glpython_step_count = 0
   _glpython_pending_abbreviations.clear()
   _glpython_full_values.clear()
@@ -1793,6 +1872,7 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False):
 
   ast_by_file = {}
   hidden_by_file = {}
+  step_functions = []
   trees = {}
   source_lines = {}
   counter = [0]
@@ -1804,6 +1884,8 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False):
       trees[path] = tree
       ast_by_file[path] = _glpython_ast_to_dict(tree)
       hidden_by_file[path] = _glpython_hidden_ranges(source, tree)
+      if path == (program_path or main_path):
+        step_functions = _glpython_step_functions(tree, source)
     except Exception as parse_error:
       ast_by_file[path] = {"error": _glpython_safe_repr(parse_error, 300)}
 
@@ -1893,4 +1975,5 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False):
     "trees": _glpython_trees,
     "globals": session_globals,
     "functions": _glpython_functions,
+    "stepFunctions": step_functions,
   })
