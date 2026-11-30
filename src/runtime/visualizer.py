@@ -337,6 +337,10 @@ _GLPYTHON_MAX_MUTED_WORK = 200 * _GLPYTHON_MAX_STEPS
 # The traced program's functions evaluated in one step: the menu's choices
 # ({qualified name: stepped through}) over the source's marks.
 _GLPYTHON_ONE_STEP_MARK = "# Visualizer: in einem Schritt"
+# Set by such a call right before it returns (P76): where the program's
+# output stood when it started, so its step can show what it printed. Read
+# once by _eval_call, like _glpython_last_call_frame_id.
+_glpython_last_one_step = None
 _glpython_step_choices = {}
 
 def _glpython_set_step_choices(choices_json):
@@ -681,6 +685,10 @@ def _glpython_eval(node, scope):
     # again. See _glpython_record_error.
     if "_glpython_site" not in error.__dict__ and not isinstance(error, _GLPYTHON_CONTROL_FLOW):
       error._glpython_site = (node, _glpython_current_path, _glpython_frame_stack[:], _glpython_current_func_stack[-1])
+    # In the body of a call evaluated in one step (P76): where it failed in
+    # the innermost call, which __call__ takes for its frame.
+    if _glpython_muted and "_glpython_inner_site" not in error.__dict__ and not isinstance(error, _GLPYTHON_CONTROL_FLOW):
+      error._glpython_inner_site = (node, _glpython_current_path)
     raise
 
 def _eval_constant(node, scope):
@@ -878,6 +886,70 @@ def _glpython_argument_stub(node, qualname):
   stub.__qualname__ = qualname
   return stub
 
+# A box's header: each parameter's value at the call ("def f(n=3):").
+def _glpython_param_annotations(def_node, call_vars):
+  arguments = def_node.args
+  positional_names = [a.arg for a in arguments.args]
+  defaults = arguments.defaults
+  param_annotations = []
+  default_nodes = dict(zip(positional_names[len(positional_names) - len(defaults):], defaults)) if defaults else {}
+  for arg_node in arguments.args:
+    if arg_node.arg in call_vars:
+      arg_id = getattr(arg_node, "_glpython_id", None)
+      if arg_id is not None:
+        # The parameter's own name is carried alongside its node id
+        # and "=value" text so the UI can match this annotation back
+        # to the matching entry in arg_sources by name (the two
+        # lists aren't necessarily parallel/same-length, e.g. a
+        # defaulted-but-omitted param has no arg_sources entry).
+        annotation = [arg_id, "=" + _glpython_safe_repr(call_vars[arg_node.arg]), arg_node.arg]
+        # A parameter with a default also carries the span of its
+        # " = 0" after the name ([line, col, end line, end col],
+        # annotation included in the name's node), which the box's
+        # header leaves out: it shows "tiefe=3", not "tiefe=3=0".
+        default_node = default_nodes.get(arg_node.arg)
+        if default_node is not None:
+          _, line, _, col = _glpython_pos(arg_node)
+          _, end_line, _, end_col = _glpython_pos(default_node)
+          annotation.append([line, col, end_line, end_col])
+        param_annotations.append(annotation)
+  return param_annotations
+
+# One frame of a call evaluated in one step that failed (P76), as a box
+# shows it at the moment of the error: the function, its parameters' values
+# at the call, its variables and where it failed (the call of the next frame,
+# or in the innermost one the failing node). Recorded while the error
+# unwinds, so the values are those of that moment. Free of anything that
+# could fail again: a RecursionError lands here near the limit.
+def _glpython_one_step_frame(function, scope, entry_vars, site):
+  global _glpython_muted
+  node, path = site
+  line, end_line, col, end_col = _glpython_pos(node)
+  muted = _glpython_muted
+  # Unmuted while the values are described, so their full texts and trees
+  # are noted for the error step.
+  _glpython_muted = 0
+  try:
+    locals_ = _glpython_snapshot_locals(scope)
+    params = _glpython_param_annotations(function.node, entry_vars)
+  except BaseException:
+    locals_, params = {}, []
+  finally:
+    _glpython_muted = muted
+  return {
+    "func": function.__name__,
+    "funcDefNodeId": getattr(function.node, "_glpython_id", None),
+    "funcDefPath": function.def_path,
+    "paramAnnotations": params,
+    "locals": locals_,
+    "path": path,
+    "nodeId": getattr(node, "_glpython_id", None),
+    "line": line,
+    "endLine": end_line if end_line is not None else line,
+    "col": col if col is not None else 0,
+    "endCol": end_col if end_col is not None else 0,
+  }
+
 class _GlpythonFunction:
   def __init__(self, node, closure_scope, name=None):
     self.node = node
@@ -900,7 +972,7 @@ class _GlpythonFunction:
     return f"<function {self.__qualname__} at {hex(id(self))}>"
 
   def __call__(self, *args, **kwargs):
-    global _glpython_call_depth, _glpython_frame_id_counter, _glpython_pending_call_node, _glpython_last_call_frame_id, _glpython_last_call_return, _glpython_current_path, _glpython_muted
+    global _glpython_call_depth, _glpython_frame_id_counter, _glpython_pending_call_node, _glpython_last_call_frame_id, _glpython_last_call_return, _glpython_current_path, _glpython_muted, _glpython_last_one_step
     # Consumed immediately, before anything else can overwrite it - see the
     # comment on _glpython_pending_call_node above.
     call_node = _glpython_pending_call_node
@@ -944,6 +1016,10 @@ class _GlpythonFunction:
         call_vars[arguments.kwarg.arg] = {k: v for k, v in kwargs.items() if k not in positional_names}
       if self._glpython_locals is None:
         self._glpython_locals = _glpython_local_names(self.node)
+      # A call in one step, or inside one, keeps its parameters' values at
+      # the call for the frames of an error (_glpython_one_step_frame).
+      entry_vars = dict(call_vars) if (one_step or _glpython_muted) else None
+      stdout_start = _glpython_stdout_len
       scope = _glpython_make_function_scope(call_vars, self._glpython_locals)
       _glpython_current_func_stack.append(self.__name__)
       if call_node is not None:
@@ -951,28 +1027,7 @@ class _GlpythonFunction:
         frame_id = _glpython_frame_id_counter
         parent_frame_id = _glpython_frame_stack[-1]
         _glpython_frame_stack.append(frame_id)
-        param_annotations = []
-        default_nodes = dict(zip(positional_names[len(positional_names) - len(defaults):], defaults)) if defaults else {}
-        for arg_node in arguments.args:
-          if arg_node.arg in call_vars:
-            arg_id = getattr(arg_node, "_glpython_id", None)
-            if arg_id is not None:
-              # The parameter's own name is carried alongside its node id
-              # and "=value" text so the UI can match this annotation back
-              # to the matching entry in arg_sources below by name (the two
-              # lists aren't necessarily parallel/same-length, e.g. a
-              # defaulted-but-omitted param has no arg_sources entry).
-              annotation = [arg_id, "=" + _glpython_safe_repr(call_vars[arg_node.arg]), arg_node.arg]
-              # A parameter with a default also carries the span of its
-              # " = 0" after the name ([line, col, end line, end col],
-              # annotation included in the name's node), which the box's
-              # header leaves out: it shows "tiefe=3", not "tiefe=3=0".
-              default_node = default_nodes.get(arg_node.arg)
-              if default_node is not None:
-                _, line, _, col = _glpython_pos(arg_node)
-                _, end_line, _, end_col = _glpython_pos(default_node)
-                annotation.append([line, col, end_line, end_col])
-              param_annotations.append(annotation)
+        param_annotations = _glpython_param_annotations(self.node, call_vars)
         # The names of the plain positionally-passed parameters this call
         # actually supplies a value for - lets the UI know which parameters
         # to show as one-step-early placeholder rows (and which to draw a
@@ -1010,16 +1065,26 @@ class _GlpythonFunction:
         return ret.value
       except BaseException as error:
         # An error in a function evaluated in one step is the call's, as a
-        # library function's is: the call site tags it (_glpython_eval).
-        if one_step and not isinstance(error, _GLPYTHON_CONTROL_FLOW):
+        # library function's is: the call site tags it (_glpython_eval). Its
+        # frames, from this call down to where it failed, go with the error
+        # (innermost first while it unwinds), for the call's step (P76).
+        if _glpython_muted and not isinstance(error, _GLPYTHON_CONTROL_FLOW):
           try:
-            error.__dict__.pop("_glpython_site", None)
+            site = error.__dict__.pop("_glpython_inner_site", None)
+            frames = error.__dict__.setdefault("_glpython_inner_frames", [])
+            if site is not None:
+              frames.append(_glpython_one_step_frame(self, scope, entry_vars, site))
+            if one_step:
+              error.__dict__.pop("_glpython_site", None)
+              del error.__dict__["_glpython_inner_frames"]
+              error._glpython_one_step = {"frames": frames[::-1], "output": [stdout_start, _glpython_stdout_len]}
           except BaseException:
             pass
         raise
       finally:
         if one_step:
           _glpython_muted -= 1
+          _glpython_last_one_step = stdout_start
         _glpython_current_path = caller_path
         _glpython_current_func_stack.pop()
         if call_node is not None:
@@ -1046,7 +1111,7 @@ def _glpython_is_own_function(func):
   return code is not None and code.co_filename in _glpython_own_files
 
 def _eval_call(node, scope, suppress_none_result=False):
-  global _glpython_pending_call_node, _glpython_last_call_frame_id
+  global _glpython_pending_call_node, _glpython_last_call_frame_id, _glpython_last_one_step
   func_ids = getattr(node, "_glpython_func_ids", None) or []
   _glpython_suppress_substitution_ids.update(func_ids)
   try:
@@ -1074,8 +1139,11 @@ def _eval_call(node, scope, suppress_none_result=False):
     _glpython_record_call_pending(node, node.func.id, scope)
   _glpython_pending_call_node = node
   _glpython_last_call_frame_id = None
+  _glpython_last_one_step = None
   value = func(*args, **kwargs)
   closes_frame_id = _glpython_last_call_frame_id
+  one_step_output = _glpython_last_one_step
+  _glpython_last_one_step = None
   _glpython_pending_call_node = None
   callee_name = getattr(func, "__name__", _glpython_node_source(node.func))
   # A bare "f(...)" statement whose result nobody uses keeps its call text
@@ -1088,6 +1156,10 @@ def _eval_call(node, scope, suppress_none_result=False):
   # show it.
   value_text = None if (suppress_none_result and value is None and not _glpython_is_own_function(func)) else _glpython_safe_repr(value)
   return_info = _glpython_last_call_return if closes_frame_id is not None else None
+  # A call evaluated in one step that printed (P76): what it printed, from
+  # where to where in the output, for its step.
+  if one_step_output is not None and one_step_output < _glpython_stdout_len:
+    return_info = {**(return_info or {}), "oneStep": {"output": [one_step_output, _glpython_stdout_len]}}
   _glpython_record(node, "eval", f"{callee_name}(...)", value_text, _glpython_current_func(), closes_frame_id=closes_frame_id, extra=return_info)
   return value
 
@@ -1425,6 +1497,8 @@ def _glpython_exec_stmt(node, scope):
     # statement itself rather than one of its expressions (e.g. "raise").
     if "_glpython_site" not in error.__dict__ and not isinstance(error, _GLPYTHON_CONTROL_FLOW):
       error._glpython_site = (node, _glpython_current_path, _glpython_frame_stack[:], _glpython_current_func_stack[-1])
+    if _glpython_muted and "_glpython_inner_site" not in error.__dict__ and not isinstance(error, _GLPYTHON_CONTROL_FLOW):
+      error._glpython_inner_site = (node, _glpython_current_path)
     raise
 
 def _glpython_exec_stmts(statements, scope):
@@ -1688,12 +1762,18 @@ class _GlpythonCapture:
 # (see the error-site tagging in _glpython_eval), tagged with the frame it
 # was raised in - so the UI can step up to the failure, with every call box
 # that was open at that moment still open.
-def _glpython_record_error(site, message):
+def _glpython_record_error(site, message, one_step=None):
   global _glpython_current_path, _glpython_frame_stack
   node, path, frame_stack, func = site
   _glpython_current_path = path
   _glpython_frame_stack = frame_stack
-  _glpython_record(node, "error", message, message, func, force=True)
+  # A call evaluated in one step failed here (P76): its frames and what it
+  # printed, if anything, go with the error step at the call.
+  extra = None
+  if one_step is not None:
+    start, end = one_step["output"]
+    extra = {"oneStep": {"frames": one_step["frames"], **({"output": [start, end]} if start < end else {})}}
+  _glpython_record(node, "error", message, message, func, force=True, extra=extra)
 
 # A traceback in the learner's terms: only their own files/lines, rebuilt
 # from the call-enter steps of the frames open at the error site - the real
@@ -1949,7 +2029,7 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
       error_hint = _glpython_error_hint(error)
       site = error.__dict__.get("_glpython_site")
       if site is not None:
-        _glpython_record_error(site, error_message)
+        _glpython_record_error(site, error_message, error.__dict__.get("_glpython_one_step"))
         error_text = _glpython_learner_traceback(site, error_message, source_lines)
       else:
         # Nothing was traced (e.g. the main file doesn't parse) - keep the
