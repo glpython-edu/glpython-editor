@@ -254,6 +254,35 @@ scrolls as in `listTree` (root in the middle, hints at the edges, arrow keys).
 The steps come from `treeModeSteps`, the trees from `buildExpressionTree`
 (`src/treeMode.ts`); `npm run test:tree` checks them on traces of the runtime.
 
+### Functions in one step (P75)
+
+Every function the traced program defines is stepped through, unless the line
+directly above its `def` (or above its first decorator) is exactly
+
+```python
+# Visualizer: in einem Schritt
+def ist_ausgewertet(baum):
+    ...
+```
+
+Then its calls are evaluated in one step, as a library function's: the call
+becomes its value, with no box and no pending step, and the steps of its body
+and of the functions it calls are left out. What it prints still happens. An
+error inside it shows at the call, and the traceback ends there. Nothing else
+marks a function: not the docstring, not a comment elsewhere. Call boxes hide
+the comment, as they hide every comment, and `help()` and the doctests don't
+see it.
+
+«⋯ Optionen» has a section **Schritt für Schritt** (`visualizerStepByStep`)
+with one checkbox per function of the traced program, in the order of its
+`def`s. A nested function or a method is named with what is around it
+(`aussen.innen`, `Baum.tiefe`). A ticked function is stepped through, and the
+marked ones start unticked; library and imported functions aren't listed.
+Changing a checkbox traces the same program again and keeps the step in the
+same call where it can. The choices hold until the page is reloaded, also for
+the next visualization; then the marks apply again. Steps as images use them
+too.
+
 ### Lists and long values
 
 Indexing a variable is one step to the element, in both modes:
