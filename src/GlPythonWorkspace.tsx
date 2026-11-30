@@ -1103,8 +1103,8 @@ type FrameProps = {
   // Only the module frame: a note shown under one of its lines (the doctest
   // expectation next to a failing example's final value).
   finalNote?: { line: number; text: string } | null
-  // A short note at the end of the failing line of the innermost box
-  // (P78: «Rekursion zu tief» for a RecursionError in a one-step call's box).
+  // A short note at the end of the failing line («Rekursion zu tief» for a
+  // RecursionError: in a one-step call's box, P78, and the error step, P79).
   errorLineNote?: string | null
   // The hint shown below the error message (an ErrorHintNote), if any.
   errorHint?: ReactNode
@@ -1375,7 +1375,7 @@ function Frame(props: FrameProps) {
               <Fragment key={index}>
                 <div className={`frame-line-row${lineStateClass}`}>
                   <span className="frame-gutter-num">{absoluteLine}</span>
-                  <div className={`frame-line${lineStateClass}`}>{content}</div>
+                  <div className={`frame-line${lineStateClass}`}>{content}{isErrorLine && errorLineNote && <span className="visual-error-line-note">{errorLineNote}</span>}</div>
                 </div>
                 {errorMessage && <div className="frame-line-row"><span className="frame-gutter-num" />{errorMessage}</div>}
                 {errorMessage && errorHint && <div className="frame-line-row"><span className="frame-gutter-num" /><div className="visual-error-hint">{errorHint}</div></div>}
@@ -1385,7 +1385,7 @@ function Frame(props: FrameProps) {
           }
           return (
             <Fragment key={index}>
-              <div className={`frame-line${lineStateClass}`}>{content}{isErrorLine && isErrorFrame && errorLineNote && <span className="visual-error-line-note">{errorLineNote}</span>}</div>
+              <div className={`frame-line${lineStateClass}`}>{content}{isErrorLine && errorLineNote && <span className="visual-error-line-note">{errorLineNote}</span>}</div>
               {errorMessage}
               {errorMessage && errorHint && <div className="visual-error-hint">{errorHint}</div>}
             </Fragment>
@@ -2642,12 +2642,14 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
   // a marked run of code is drawn without its syntax colours, which gave
   // the next step away). What the step shows - a call box one step early,
   // a variable about to be assigned - comes from the view, not from this.
+  // «Rekursion zu tief» at a RecursionError's failing line (P78, P79).
+  const recursionNoteFor = (step: TraceStep | null) => step && /^RecursionError\b/.test(step.label) ? t.visualizerRecursionTooDeep ?? 'Recursion too deep' : null
   const rootFrame = (view: StepView, unmarked = false) => {
     const collapsedLabel = view.collapsedCalls
       ? t.visualizerCollapsedCalls?.(view.collapsedCalls.hiddenCount, view.collapsedCalls.callText)
         ?? `\u2026 ${view.collapsedCalls.hiddenCount} more calls${view.collapsedCalls.callText ? ` of ${view.collapsedCalls.callText}` : ''} \u2026`
       : ''
-    return <Frame frameId={0} path={visualRootPath ?? project.mainFile} scope={{ kind: 'module' }} openFrames={view.framesForRender} nodeIndexByFile={astIndexByFile} visualSources={visualSources} trace={visualTrace?.trace ?? []} uptoStep={view.currentStep?.step ?? -1} currentStep={view.currentStep} nextStep={unmarked ? null : view.nextStep} monaco={monaco} valueKindLabels={valueKindLabels} hiddenRanges={visualTrace?.hidden ?? {}} declareTarget={view.declareTarget} pendingCallLocals={view.pendingCallLocals} errorStep={view.isAtErrorStep ? errorTraceStep : null} collapsedCalls={view.collapsedCalls} collapsedCallsLabel={collapsedLabel} substitutionMode={substitutionMode} boxHint={boxHintFor} trees={treeMode ? { active: view.activeTrees, framesAt: treeFramesAt } : null} insideBox={false} activeHost={view.activeHost} errorHost={view.errorHost} finalNote={finalNoteAt(view)} errorHint={view.isAtErrorStep && visualTrace?.errorHint && t.errorHint?.(visualTrace.errorHint, 'other') ? <ErrorHintNote hint={visualTrace.errorHint} t={t} /> : null} />
+    return <Frame frameId={0} path={visualRootPath ?? project.mainFile} scope={{ kind: 'module' }} openFrames={view.framesForRender} nodeIndexByFile={astIndexByFile} visualSources={visualSources} trace={visualTrace?.trace ?? []} uptoStep={view.currentStep?.step ?? -1} currentStep={view.currentStep} nextStep={unmarked ? null : view.nextStep} monaco={monaco} valueKindLabels={valueKindLabels} hiddenRanges={visualTrace?.hidden ?? {}} declareTarget={view.declareTarget} pendingCallLocals={view.pendingCallLocals} errorStep={view.isAtErrorStep ? errorTraceStep : null} collapsedCalls={view.collapsedCalls} collapsedCallsLabel={collapsedLabel} substitutionMode={substitutionMode} boxHint={boxHintFor} trees={treeMode ? { active: view.activeTrees, framesAt: treeFramesAt } : null} insideBox={false} activeHost={view.activeHost} errorHost={view.errorHost} errorLineNote={view.isAtErrorStep ? recursionNoteFor(errorTraceStep) : null} finalNote={finalNoteAt(view)} errorHint={view.isAtErrorStep && visualTrace?.errorHint && t.errorHint?.(visualTrace.errorHint, 'other') ? <ErrorHintNote hint={visualTrace.errorHint} t={t} /> : null} />
   }
   // What a call evaluated in one step did inside (P76): the boxes of its
   // calls at the moment of the error, one inside the other, as «Kasten»
@@ -2665,7 +2667,7 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
     const collapsed = openFrames ? collapseDeepCallChain(openFrames, 1) : null
     // Why the innermost call failed, where a RecursionError's underline
     // alone doesn't say it (P78).
-    const recursionNote = errorAt && /^RecursionError\b/.test(errorAt.label) ? t.visualizerRecursionTooDeep ?? 'Recursion too deep' : null
+    const recursionNote = errorAt ? recursionNoteFor(errorAt) : null
     const collapsedLabel = collapsed ? t.visualizerCollapsedCalls?.(collapsed.hiddenCount, collapsed.callText) ?? `\u2026 ${collapsed.hiddenCount} more calls${collapsed.callText ? ` of ${collapsed.callText}` : ''} \u2026` : ''
     return <>
       {frameTrace && errorAt && openFrames && <div className="visualizer-one-step-frames"><Frame frameId={ONE_STEP_FIRST_FRAME_ID} path={frameTrace[0].funcDefPath ?? ''} scope={{ kind: 'call', funcDefNodeId: frameTrace[0].funcDefNodeId ?? -1 }} openFrames={openFrames} nodeIndexByFile={astIndexByFile} visualSources={visualSources} trace={frameTrace} uptoStep={errorAt.step} currentStep={errorAt} nextStep={null} monaco={monaco} valueKindLabels={valueKindLabels} hiddenRanges={visualTrace?.hidden ?? {}} declareTarget={null} pendingCallLocals={null} errorStep={errorAt} collapsedCalls={collapsed} collapsedCallsLabel={collapsedLabel} substitutionMode={false} boxHint={boxHintFor} trees={null} insideBox activeHost={null} errorHost={null} errorLineNote={recursionNote} /></div>}
