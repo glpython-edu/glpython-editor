@@ -283,6 +283,26 @@ same call where it can. The choices hold until the page is reloaded, also for
 the next visualization; then the marks apply again. Steps as images use them
 too.
 
+**What happened inside (P76).** The step of such a call opens what it did,
+the way the footer's entries open a definition: hover over the call, tap it or
+focus it, and a box opens over the code. When the call failed, the step at
+the call opens the boxes of the calls from it down to the error, one inside
+the other as «Kasten» draws them, at the moment of the error. Each box has its
+variables, and the innermost one has the failing line and Python's message. A
+marked recursive function that fails four calls deep opens four boxes. The
+open box scrolls itself to the innermost one. When the call printed something,
+its step opens those lines too, below the boxes if there are any. A call that
+neither failed nor printed opens nothing, and nothing shows before it is
+opened. For now, a stack deeper than seven calls isn't drawn
+(`ONE_STEP_MAX_FRAMES`), because that many boxes one inside the other would
+make the page stop responding. How it should look is still open.
+
+The runtime gives this as the step's `oneStep`: `output` is `[start, end)` in
+the trace's output, and `frames` (only on the error step) lists each frame's
+function, parameters, variables and failing node, outermost first.
+`oneStepFrameTrace` turns the frames into a trace of their own, which `Frame`
+draws.
+
 ### Lists and long values
 
 Indexing a variable is one step to the element, in both modes:

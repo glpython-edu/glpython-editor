@@ -116,6 +116,10 @@ expect("slide 5, marked: no pending step for a helper", [step["label"] for step 
 
 # The menu's choices: ticking a marked function brings its steps back,
 # unticking an unmarked one takes them away.
+# P76.1: ticking one helper brings its calls' steps back - five calls of
+# ist_ausgewertet with 6 steps each, two of operator_anwenden with 19 between them.
+expect("slide 5, marked, ist_ausgewertet ticked", len(trace(MARKED, {"ist_ausgewertet": True})["trace"]), 75)
+expect("slide 5, marked, operator_anwenden ticked", len(trace(MARKED, {"operator_anwenden": True})["trace"]), 64)
 expect("marked, ticked in the menu: as without marks", [(step["kind"], step["label"], step["valueText"], step["frameId"]) for step in ticked["trace"]],
        [(step["kind"], step["label"], step["valueText"], step["frameId"]) for step in plain["trace"]])
 expect("unmarked, unticked in the menu: as marked", len(trace(MAIN, {"ist_ausgewertet": False, "operator_anwenden": False})["trace"]), 45)
@@ -140,6 +144,33 @@ expect("an error in one step: the traceback", failing["error"], 'Traceback (most
 stepped = trace(FAILING, {"kehrwert": True})
 expect("stepped through: the error in hilfe's box", (stepped["trace"][-1]["line"], frames_of(stepped).get(stepped["trace"][-1]["frameId"])), (6, "hilfe"))
 
+# P76: the frames of the error, from the call evaluated in one step down to
+# where it failed, outermost first, as a box shows each at that moment.
+def frames(result):
+    return [(frame["func"], frame["locals"], frame["line"], frame["col"], frame["endCol"], [text for _, text, *_ in frame["paramAnnotations"]]) for frame in result["trace"][-1]["oneStep"]["frames"]]
+SUMME = MARK + "def kehrwert(x):\n    return 1 / x\n\ndef summe_kehrwerte(a, b):\n    return kehrwert(a) + kehrwert(b)\n\nprint(summe_kehrwerte(2, 0))\n"
+summe = trace(SUMME)
+expect("an error in one step: its frame", frames(summe), [("kehrwert", {"x": "0"}, 3, 11, 16, ["=0"])])
+expect("an error in one step: at the call", (summe["trace"][-1]["line"], summe["trace"][-1]["col"]), (6, 25))
+expect("an error in one step: nothing printed", "output" in summe["trace"][-1]["oneStep"], False)
+expect("an error in one step: in the frame below too", frames(failing), [("kehrwert", {"x": "0"}, 3, 11, 19, ["=0"]), ("hilfe", {"x": "0"}, 6, 11, 16, ["=0"])])
+countdown = trace(MARK + "def countdown(n):\n    print(n)\n    return 10 / n + countdown(n - 1)\n\ncountdown(3)\n")
+expect("a recursive function in one step failing at depth 4", frames(countdown), [
+    ("countdown", {"n": "3"}, 4, 20, 36, ["=3"]), ("countdown", {"n": "2"}, 4, 20, 36, ["=2"]),
+    ("countdown", {"n": "1"}, 4, 20, 36, ["=1"]), ("countdown", {"n": "0"}, 4, 11, 17, ["=0"])])
+expect("a recursive function in one step: what it printed", countdown["trace"][-1]["oneStep"]["output"], [0, 8])
+nested = trace(MARK + "def aussen(x):\n    y = x * 2\n    return innen(y) + 1\n\n" + MARK + "def innen(x):\n    return 1 / x\n\naussen(0)\n")
+expect("a marked function failing in another marked one: both frames", frames(nested), [("aussen", {"x": "0", "y": "0"}, 4, 11, 19, ["=0"]), ("innen", {"x": "0"}, 8, 11, 16, ["=0"])])
+expect("stepped through: no frames of one step", "oneStep" in stepped["trace"][-1], False)
+caught = trace(MARK + "def f(x):\n    return 1 / x\n\ntry:\n    f(0)\nexcept ZeroDivisionError:\n    pass\nprint(1 / 0)\n")
+expect("an error caught after a call in one step: not the later error's", "oneStep" in caught["trace"][-1], False)
+# P76.4: what a call in one step printed, on its step; nothing without.
+printing2 = trace(MARK + "def gruss(name):\n    print('Hallo', name)\n    print('Tschüss')\n\n" + MARK + "def doppelt(x):\n    return 2 * x\n\ngruss('Ada')\ny = doppelt(4)\n")
+expect("printing in one step: its step shows None and what it printed", [(step["label"], step["valueText"], step.get("oneStep")) for step in printing2["trace"] if step["label"] in ("gruss(...)", "doppelt(...)")],
+       [("gruss(...)", "None", {"output": [0, 18]}), ("doppelt(...)", "8", None)])
+expect("printing in one step: the range", printing2["output"][0:18], "Hallo Ada\nTschüss\n")
+expect("a stepped call: nothing of one step", [step for step in plain["trace"] if "oneStep" in step], [])
+
 # Only that exact line directly above the def marks a function.
 for label, source in [
     ("a blank line between", "# Visualizer: in einem Schritt\n\ndef f():\n    return 1\nf()\n"),
@@ -163,6 +194,7 @@ expect("an endless loop in one step: cut off", endless["truncated"], True)
 # What the function prints and draws still happens, in its step.
 printing = trace(MARK + "def f(x):\n    print('in f', x)\n    return x\nprint(f(1) + f(2))\n")
 expect("printing in one step: the output", printing["output"], "in f 1\nin f 2\n3\n")
+expect("printing in one step: each call its own", [step.get("oneStep") for step in printing["trace"] if step["label"] == "f(...)"], [{"output": [0, 7]}, {"output": [7, 14]}])
 values = [(step["label"], step["stdoutLen"]) for step in printing["trace"] if step["label"] == "f(...)"]
 expect("printing in one step: the output with its call", values, [("f(...)", 7), ("f(...)", 14)])
 

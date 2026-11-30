@@ -224,6 +224,13 @@
 .visualizer-globals-value-text { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .visualizer-globals-peek .full-value-cut { margin: 6px 0 0; }
 .visualizer-globals-peek .full-value-tree { margin-top: 8px; }
+/* The step of a call evaluated in one step opens what happened inside (P76), like the footer's entries: nothing shows until it is opened. */
+.visualizer-canvas [data-one-step] { cursor: default; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.visualizer-canvas [data-one-step]:focus-visible { outline: 2px solid var(--glp-accent); outline-offset: 1px; }
+.visualizer-one-step-peek .frame-box { margin-left: 0; }
+.visualizer-one-step-peek .frame-box .frame-box { margin-left: 4px; }
+.visualizer-one-step-peek .frame-box--current > .frame-vars { position: static; }
+.visualizer-one-step-frames + .visualizer-one-step-output { margin-top: 8px; }
 .visualizer-canvas { position: relative; }
 /* Steps drawn only to measure their height (compact hosts, see
    steadyHeightCandidates): laid out at the canvas's width, never shown. */
@@ -419,6 +426,8 @@
 .visualizer-options-item[aria-checked="true"] .visualizer-options-check { background: var(--glp-accent); border-color: var(--glp-accent); }
 .visualizer-options-heading { padding: 8px 10px 2px; color: var(--glp-text-muted); font: 12px/1.3 var(--glp-font-ui); }
 .visualizer-options-name { font-family: var(--glp-font-code); }
+/* The functions under «Schritt für Schritt»: indented by a checkbox and its gap, so they read as the heading's group (P76). */
+.visualizer-options-group .visualizer-options-item { padding-left: 32px; }
 .visualizer-options-item[aria-checked="true"] .visualizer-options-check::after { content: ""; width: 4px; height: 8px; margin-top: -2px; border: solid var(--glp-on-accent); border-width: 0 2px 2px 0; transform: rotate(45deg); }
 .visualizer-mode { display: inline-flex; padding: 2px; background: var(--glp-bg); border: 1px solid var(--glp-border-control); border-radius: var(--glp-radius); }
 .visualizer-mode button { padding: 3px 10px; color: var(--glp-text); background: transparent; border: 0; border-radius: var(--glp-radius); font: 600 13px/1.4 var(--glp-font-ui); cursor: pointer; }

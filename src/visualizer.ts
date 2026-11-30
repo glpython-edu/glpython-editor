@@ -16,6 +16,25 @@ import type { ValueTree } from './treeLayout'
 // traceback line as its label/valueText.
 export type TraceStepKind = 'eval' | 'exec' | 'branch' | 'loop-iter' | 'call-enter' | 'call-pending' | 'error'
 
+// One call inside a call evaluated in one step that failed (P76), as a box
+// would show it at the moment of the error: its parameters' values at the
+// call, its variables, and where it failed - the call of the next frame, or
+// in the innermost frame the node that raised.
+export type OneStepFrame = {
+  func: string
+  funcDefNodeId: number
+  funcDefPath: string
+  paramAnnotations: Array<ParamAnnotation>
+  locals: Record<string, string>
+  path: string
+  nodeId: number
+  line: number
+  endLine: number
+  col: number
+  endCol: number
+}
+export type OneStepInside = { frames?: OneStepFrame[]; output?: [number, number] }
+
 export type ParamAnnotation = [number, string, string, [number, number, number, number]?]
 
 export type TraceStep = {
@@ -108,6 +127,12 @@ export type TraceStep = {
   // and [name node id, value text] for the call's own variables read in it.
   returnNodeId?: number | null
   returnNames?: Array<[number, string]>
+  // On the step of a call evaluated in one step (P75) - its "eval" step, or
+  // the "error" step at the call when it failed (P76): what happened inside,
+  // which the step opens like the footer's entries. `frames` (only after an
+  // error): the calls from it down to where it failed, outermost first.
+  // `output`: what it printed, [start, end) in the trace's output.
+  oneStep?: OneStepInside
   // On an "if" statement's "branch" step: its condition with the names
   // replaced by their values, e.g. "2 == 0".
   conditionText?: string | null
@@ -1177,4 +1202,70 @@ export function hasEvaluationChain(trace: TraceStep[], ast: Record<string, AstFi
   for (const s of trace) if (s.kind === 'call-enter') enterByFrame.set(s.frameId, s)
   const statement = rootStatementOf(step, enterByFrame, rootPath, ast[rootPath], nodeIndexByFile)
   return statement !== null && chainExpressionOf(statement) !== null
+}
+
+// The frames of a failing call evaluated in one step (P76) as a trace of
+// their own, for Frame to draw them as boxes at the moment of the error: a
+// call-enter step per frame, anchored at the previous frame's failing node,
+// then the error step in the innermost frame. Frame ids from FIRST on, so
+// they can't be taken for the trace's own.
+export const ONE_STEP_FIRST_FRAME_ID = 1_000_000
+// Deeper stacks aren't drawn for now: that many boxes one inside the other
+// would make the page stop responding (see collapseDeepCallChain, which
+// starts shortening a chain of boxes at this depth). How a deep stack
+// should look is still to be decided.
+export const ONE_STEP_MAX_FRAMES = 7
+// Whether the step of a call evaluated in one step has anything to open.
+export function oneStepHasInside(step: TraceStep): boolean {
+  const frames = step.oneStep?.frames
+  return (frames !== undefined && frames.length > 0 && frames.length <= ONE_STEP_MAX_FRAMES) || step.oneStep?.output !== undefined
+}
+export function oneStepFrameTrace(errorStep: TraceStep): TraceStep[] | null {
+  const frames = errorStep.oneStep?.frames
+  if (!frames || frames.length === 0 || frames.length > ONE_STEP_MAX_FRAMES) return null
+  const base = { stdoutLen: 0, graphicsLen: 0, resetNodeIds: [], annotateNodeId: null, annotateText: null, argSources: [], closesFrameId: null, lookupName: null, lookupFrameId: null, valueText: null }
+  const steps: TraceStep[] = frames.map((frame, index) => {
+    const anchor = index === 0 ? errorStep : frames[index - 1]
+    return {
+      ...base,
+      step: index,
+      path: anchor.path,
+      func: frame.func,
+      line: anchor.line,
+      endLine: anchor.endLine,
+      col: anchor.col,
+      endCol: anchor.endCol,
+      kind: 'call-enter',
+      label: `def ${frame.func}(...)`,
+      nodeId: anchor.nodeId,
+      locals: frame.locals,
+      frameId: ONE_STEP_FIRST_FRAME_ID + index,
+      parentFrameId: index === 0 ? 0 : ONE_STEP_FIRST_FRAME_ID + index - 1,
+      funcDefNodeId: frame.funcDefNodeId,
+      funcDefPath: frame.funcDefPath,
+      paramAnnotations: frame.paramAnnotations,
+    }
+  })
+  const innermost = frames[frames.length - 1]
+  steps.push({
+    ...base,
+    step: frames.length,
+    path: innermost.path,
+    func: innermost.func,
+    line: innermost.line,
+    endLine: innermost.endLine,
+    col: innermost.col,
+    endCol: innermost.endCol,
+    kind: 'error',
+    label: errorStep.label,
+    valueText: errorStep.label,
+    nodeId: innermost.nodeId,
+    locals: innermost.locals,
+    frameId: ONE_STEP_FIRST_FRAME_ID + frames.length - 1,
+    parentFrameId: null,
+    funcDefNodeId: null,
+    funcDefPath: null,
+    paramAnnotations: [],
+  })
+  return steps
 }
