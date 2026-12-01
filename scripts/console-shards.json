@@ -13,6 +13,8 @@
     "listtree-layout": 2,
     "p63-dev-badge": 2,
     "p72-steady-height-scrollbars": 2,
+    "p74b-output-leading-spaces": 2,
+    "p75-one-step-functions": 2,
     "tests-report-in-view": 2,
     "coverage": 3,
     "embed-height-cap": 3,
@@ -32,7 +34,10 @@
     "p68c-step-images-colours": 4,
     "p68d-step-images-trees": 4,
     "p70-chain-steps": 4,
+    "p76-one-step-inside": 4,
     "steady-height": 4,
-    "trees-feature": 4
+    "trees-feature": 4,
+    "p78-one-step-effect-recursion": 1,
+    "p79-recursion-note-error-step": 2
   }
 }

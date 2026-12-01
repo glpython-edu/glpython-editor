@@ -96,7 +96,9 @@ let failed = 0
 // "--list" nothing runs: each part's cases are printed.
 //   npm run test:console -- --shard 2/4
 //   npm run test:console -- --list --shard 1/4   (the count is what counts)
+// "--case name" runs that case only (and the warm-up), for working on it.
 const args = process.argv.slice(2)
+const onlyCase = args.includes('--case') ? args[args.indexOf('--case') + 1] : null
 const listOnly = args.includes('--list')
 const shardArg = args.includes('--shard') ? args[args.indexOf('--shard') + 1] : args.find((arg) => arg.startsWith('--shard='))?.slice('--shard='.length)
 const shardMap = JSON.parse(await readFile(new URL('./console-shards.json', import.meta.url), 'utf8'))
@@ -120,7 +122,7 @@ const failures = []
 const testCase = async (name, run) => {
   if (caseNames.has(name)) throw new Error(`two cases named ${name}`)
   caseNames.add(name)
-  if (listOnly || (shard && shardOf(name) !== shard.index)) return
+  if (listOnly || (shard && shardOf(name) !== shard.index) || (onlyCase !== null && name !== onlyCase)) return
   const before = failed
   const started = Date.now()
   try {
@@ -284,8 +286,8 @@ try {
   // COOP/COEP, so the embed is cross-origin isolated and can wait, as the IDE.
   const isolated = { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' }
   const language = 'def berechnen(text):\n    return eval(text)\n\ndef repl():\n    text = input("> ")\n    if text == "ende":\n        return\n    print(berechnen(text))\n    repl()\n'
-  const openEmbed = async (headers, query = '', width = 760, at = origin) => {
-    const page = await newPage({ viewport: { width: 800, height: 950 } })
+  const openEmbed = async (headers, query = '', width = 760, at = origin, pageOptions = { viewport: { width: 800, height: 950 } }) => {
+    const page = await newPage(pageOptions)
     await page.route((url) => url.pathname === '/check-console.html', (route) => route.fulfill({ contentType: 'text/html', body: harness.replace('width:760px', `width:${width}px`), headers }))
     await page.goto(`${at}/check-console.html${query}`)
     await page.waitForFunction(() => window.ready, null, { timeout: 120000 })
@@ -2282,6 +2284,579 @@ try {
         await enterRepl(frame, '__main__.y * 10')
         await frame.locator('.console').getByText('50', { exact: true }).waitFor({ timeout: 30000 })
         console.log('__main__: the run file and the REPL: ok')
+      } catch (error) {
+        failed += 1
+        console.error(error.message)
+        console.error('console:', JSON.stringify(await consoleText(frame).catch(() => '?')))
+      }
+      await page.close()
+    }
+  })
+  await testCase('p75-one-step-functions', async () => {
+    // P75: the program's functions marked "# Visualizer: in einem Schritt"
+    // directly above their "def" are evaluated in one step, as a library
+    // function: no box, its call one step to its value. «⋯ Optionen» lists
+    // the program's functions under «Schritt für Schritt», the marked ones
+    // unticked; ticking one brings its steps back, unticking one takes them
+    // away, and the step shown stays in the same call. Etappe 5, slide 5,
+    // in «Ersetzung» and «Kasten», with and without trees.
+    const mark = '# Visualizer: in einem Schritt\n'
+    const slide5 = 'from parser import ist_liste\n\ndef ist_ausgewertet(baum):\n    if ist_liste(baum):\n        return False\n    else:\n        return True\n\ndef operator_anwenden(op, x, y):\n    if op == "+":\n        return x + y\n    if op == "*":\n        return x * y\n\ndef auswerten(baum):\n    if ist_ausgewertet(baum):\n        return baum\n    return operator_anwenden(baum[0], auswerten(baum[1]), auswerten(baum[2]))\n\nauswerten([\'+\', 2, [\'*\', 3, 4]])\n'
+    const marked = slide5.replace('def ist_ausgewertet', `${mark}def ist_ausgewertet`).replace('def operator_anwenden', `${mark}def operator_anwenden`)
+    const parser = 'def ist_liste(x):\n    return isinstance(x, list)\n'
+    const visualize = async (page, frame, source) => {
+      const files = [{ path: 'main.py', source }, { path: 'parser.py', source: parser }]
+      // A new trace: its steps differ in number from the one shown.
+      const before = await frame.locator('.visualizer-scrubber').getAttribute('max', { timeout: 1000 }).catch(() => null)
+      await page.evaluate((files) => document.querySelector('#embed').contentWindow.postMessage({ type: 'glpython:visualize', version: 4, source: files[0].source, files, mainFile: 'main.py', mode: 'eval' }, location.origin), files)
+      await frame.locator(before === null ? '.visualizer-scrubber' : `.visualizer-scrubber:not([max="${before}"])`).waitFor({ timeout: 60000 })
+      await frame.locator('.visualizer-step-count').filter({ hasText: 'Vor der Ausführung' }).waitFor({ timeout: 60000 })
+    }
+    const steps = async (frame) => Number(await frame.locator('.visualizer-scrubber').getAttribute('max')) + 1
+    const menu = async (frame) => {
+      await frame.getByRole('button', { name: 'Optionen' }).click()
+      const group = frame.getByRole('group', { name: 'Schritt für Schritt' })
+      const entries = await group.getByRole('menuitemcheckbox').evaluateAll((items) => items.map((item) => [item.textContent, item.getAttribute('aria-checked') === 'true']))
+      await frame.getByRole('menuitemcheckbox', { name: 'Schritte animieren' }).press('Escape')
+      return entries
+    }
+    // Ticks or unticks a function and waits for the steps traced again.
+    const choose = async (frame, name, before) => {
+      await frame.getByRole('button', { name: 'Optionen' }).click()
+      await frame.getByRole('group', { name: 'Schritt für Schritt' }).getByRole('menuitemcheckbox', { name }).click()
+      await frame.getByRole('menuitemcheckbox', { name: 'Schritte animieren' }).press('Escape')
+      await frame.locator(`.visualizer-scrubber:not([max="${before - 1}"])`).waitFor({ timeout: 60000 })
+    }
+    const helperBoxes = (frame) => frame.locator(`${shown}:not(.frame-box--root)`).evaluateAll((boxes) => boxes.filter((box) => !box.textContent.includes('def auswerten')).length)
+    // The boxes drawn for the step, not the ghosts of boxes just closed.
+    const shown = '.visualizer-view > .visualizer-canvas .frame-box:not(.visual-closing-box-ghost .frame-box)'
+    const currentBaum = (frame) => frame.locator(`${shown}.frame-box--current > .frame-vars .locals-row[data-name="baum"]`).innerText()
+    const counts = {}
+    for (const view of ['Ersetzung', 'Kasten', 'Baum', 'Kasten mit Bäumen']) {
+      const label = `one step: slide 5 in «${view}»`
+      const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900')
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const frame = page.frameLocator('#embed')
+      try {
+        await visualize(page, frame, slide5)
+        await showView(frame, view)
+        const plain = await steps(frame)
+        assert.deepEqual(await menu(frame), [['ist_ausgewertet', true], ['operator_anwenden', true], ['auswerten', true]], 'unmarked: every function stepped through')
+        await visualize(page, frame, marked)
+        const oneStep = await steps(frame)
+        assert.deepEqual(await menu(frame), [['ist_ausgewertet', false], ['operator_anwenden', false], ['auswerten', true]], 'marked: the helpers unticked')
+        assert.ok(oneStep < plain, `fewer steps with the helpers in one step (${oneStep} of ${plain})`)
+        // No step shows a helper's box.
+        const next = frame.getByRole('button', { name: 'Nächster Schritt' })
+        let boxes = 0
+        for (;;) {
+          boxes += await helperBoxes(frame)
+          if (!(await next.isEnabled())) break
+          await next.click()
+        }
+        assert.equal(boxes, 0, 'no box of a helper')
+        // In the third call of auswerten (baum = ['*', 3, 4]), a few steps in:
+        // ticking ist_ausgewertet keeps that call.
+        await frame.getByRole('button', { name: 'Erster Schritt' }).click()
+        let guard = 0
+        while (!(await frame.locator(`${shown}.frame-box--current > .frame-vars .locals-row[data-name="baum"]`).count()) || await currentBaum(frame) !== "baum\n['*', 3, 4]") {
+          await next.click()
+          if ((guard += 1) > oneStep) throw new Error('never in the call with [\'*\', 3, 4]')
+        }
+        await next.click()
+        await next.click()
+        const baum = await currentBaum(frame)
+        const step = Number(await frame.locator('.visualizer-scrubber').getAttribute('value'))
+        await choose(frame, 'ist_ausgewertet', oneStep)
+        const ticked = await steps(frame)
+        assert.ok(ticked > oneStep, `ticked: its steps back (${ticked} of ${oneStep})`)
+        // P76.1: ist_ausgewertet's five calls bring 6 steps each back.
+        if (view === 'Kasten') assert.equal(ticked, 75, 'ticked in «Kasten»: 75 steps')
+        assert.equal(await currentBaum(frame), baum, 'ticked: still in the same call of auswerten')
+        assert.ok(Number(await frame.locator('.visualizer-scrubber').getAttribute('value')) > step, 'ticked: further on, by its steps')
+        await choose(frame, 'operator_anwenden', ticked)
+        assert.equal(await steps(frame), plain, 'both ticked: as without the marks')
+        assert.equal(await currentBaum(frame), baum, 'both ticked: still in the same call of auswerten')
+        // Unticking auswerten too: the whole call is one step.
+        await choose(frame, 'auswerten', plain)
+        const whole = await steps(frame)
+        // It was in the call: now at its one step, near the end.
+        assert.ok(Number(await frame.locator('.visualizer-scrubber').getAttribute('value')) >= whole - 2, 'auswerten in one step: at its step')
+        if (await frame.getByRole('button', { name: 'Letzter Schritt' }).isEnabled()) await frame.getByRole('button', { name: 'Letzter Schritt' }).click()
+        assert.equal(await frame.locator(`${shown}:not(.frame-box--root)`).count(), 0, 'auswerten in one step: no box')
+        counts[view] = [plain, oneStep, whole]
+        console.log(`${label}: ok (${plain} steps, with the helpers marked ${oneStep}, with auswerten too ${whole})`)
+      } catch (error) {
+        failed += 1
+        console.error(`${label}: ${error.message}`)
+      }
+      await page.close()
+    }
+    // An error in a function evaluated in one step: at its call.
+    {
+      const label = 'one step: an error at the call'
+      const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900')
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const frame = page.frameLocator('#embed')
+      try {
+        await visualize(page, frame, `${mark}def kehrwert(x):\n    return hilfe(x)\n\ndef hilfe(x):\n    return 1 / x\n\nprint(kehrwert(0))\n`)
+        await showView(frame, 'Kasten')
+        await frame.getByRole('button', { name: 'Letzter Schritt' }).click()
+        assert.equal(await frame.locator('.visual-error-message').first().innerText(), 'ZeroDivisionError: division by zero', 'the error')
+        assert.equal(await frame.locator(`${shown}:not(.frame-box--root)`).count(), 0, 'no box')
+        console.log(`${label}: ok`)
+      } catch (error) {
+        failed += 1
+        console.error(`${label}: ${error.message}`)
+      }
+      await page.close()
+    }
+  })
+  // The one-step cases' helpers (P76-P78).
+  const mark = '# Visualizer: in einem Schritt\n'
+  // Waits for the new program's code in the view (with or without the
+  // mark): two programs may have as many steps.
+  const visualize = async (page, frame, source) => {
+    await page.evaluate((source) => document.querySelector('#embed').contentWindow.postMessage({ type: 'glpython:visualize', version: 4, source, files: [{ path: 'main.py', source }], mainFile: 'main.py', mode: 'eval' }, location.origin), source)
+    const firstLine = source.split('\n').find((line) => line.startsWith('def '))
+    const lastLine = source.trimEnd().split('\n').at(-1)
+    for (let waited = 0; ; waited += 100) {
+      const text = await frame.locator('.visualizer-view > .visualizer-canvas').innerText({ timeout: 60000 }).catch(() => '')
+      const count = await frame.locator('.visualizer-step-count').innerText().catch(() => '')
+      if (text.includes(firstLine) && text.includes(lastLine) && text.includes(mark.trim()) === source.includes(mark) && count.includes('Vor der Ausführung')) break
+      if (waited > 60000) throw new Error(`not visualized: ${lastLine}`)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+  }
+  const peek = (frame) => frame.locator('#glp-one-step-peek')
+  const trigger = (frame) => frame.locator('.visualizer-view > .visualizer-canvas [data-one-step]').first()
+  const away = async (page, frame) => {
+    await page.mouse.move(0, 0)
+    await frame.locator('.visualizer-globals-peek').waitFor({ state: 'detached', timeout: 5000 })
+  }
+  const last = async (frame) => {
+    const button = frame.getByRole('button', { name: 'Letzter Schritt' })
+    if (await button.isEnabled()) await button.click()
+  }
+  await testCase('p76-one-step-inside', async () => {
+    // P76: the step of a call evaluated in one step opens what happened
+    // inside, as the footer's entries open a definition (hover, tap, focus):
+    // after an error the boxes from that call down to the error, at the
+    // moment of the error, one inside the other; what it printed. Nothing
+    // shows until it is opened. And the menu's functions are indented
+    // under «Schritt für Schritt».
+    const sources = {
+      kehrwert: `${mark}def kehrwert(x):\n    return 1 / x\n\ndef summe_kehrwerte(a, b):\n    return kehrwert(a) + kehrwert(b)\n\nprint(summe_kehrwerte(2, 0))\n`,
+      countdown: `${mark}def countdown(n):\n    return 10 / n + countdown(n - 1)\n\ncountdown(3)\n`,
+      nested: `${mark}def aussen(x):\n    return innen(x) + 1\n\n${mark}def innen(x):\n    return 1 / x\n\naussen(0)\n`,
+      // The instructor's blocks (P77): 5 fails in the fourth call (n = 2),
+      // 6 prints twice and returns None, 7 ends in a RecursionError.
+      fakultaet: `${mark}def fakultaet(n):\n    if n == 0:\n        return 1\n    return n / (n - 2) * fakultaet(n - 1)\n\nfakultaet(5)\n`,
+      printing: `${mark}def melden(name):\n    print("Hallo", name)\n    print("Tschüss", name)\n\n${mark}def doppelt(x):\n    return 2 * x\n\nmelden("Ada")\ndoppelt(4)\n`,
+      deep: `${mark}def countdown(n):\n    return countdown(n - 1)\n\nstart = 5\ncountdown(start)\n`,
+    }
+    // The boxes in the opened box: [function, variables, the failing line].
+    const boxes = (frame) => peek(frame).locator('.frame-box').evaluateAll((all) => all.map((box) => [
+      box.querySelector('.frame-code')?.textContent.match(/def (\w+)/)?.[1],
+      [...box.querySelectorAll(':scope > .frame-vars .locals-row')].map((row) => row.innerText.replace('\n', ' = ')).join(', '),
+      box.querySelector(':scope > .frame-code > .visual-error-line')?.innerText.trim() ?? null,
+      box.parentElement.closest('.frame-box') !== null,
+    ]))
+
+    // On the Mac: hovering opens it, leaving closes it, as the footer's.
+    {
+      const label = 'one step inside: an error, hovering'
+      const page = await openEmbed({}, '?features=visualize,listtree,tree,export&cap=900')
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const frame = page.frameLocator('#embed')
+      try {
+        // The menu (P76.2): the functions indented under «Schritt für
+        // Schritt», «Kommentare» outside; every item as high as before.
+        await visualize(page, frame, sources.kehrwert)
+        await frame.getByRole('button', { name: 'Optionen' }).click()
+        const checkLeft = (item) => item.locator('.visualizer-options-check').evaluate((box) => box.getBoundingClientRect().left)
+        const functionItem = frame.getByRole('group', { name: 'Schritt für Schritt' }).getByRole('menuitemcheckbox', { name: 'kehrwert', exact: true })
+        const comments = frame.getByRole('menuitemcheckbox', { name: 'Kommentare' })
+        const indent = await checkLeft(functionItem) - await checkLeft(comments)
+        assert.ok(indent >= 16 && indent <= 28, `the functions indented (${indent}px)`)
+        const heading = await frame.locator('.visualizer-options-heading').evaluate((element) => element.getBoundingClientRect().left + parseFloat(getComputedStyle(element).paddingLeft))
+        assert.ok(await checkLeft(functionItem) > heading, 'the checkboxes right of the heading\'s text')
+        assert.equal(await functionItem.evaluate((item) => item.offsetHeight), await comments.evaluate((item) => item.offsetHeight), 'a function as high as «Kommentare»')
+        await comments.press('Escape')
+
+        // kehrwert(0) from summe_kehrwerte(2, 0): x = 0 and the failing line.
+        await showView(frame, 'Kasten')
+        await last(frame)
+        assert.equal(await peek(frame).count(), 0, 'nothing open at first')
+        assert.equal(await trigger(frame).innerText(), 'kehrwert(0)', 'the failing call opens it')
+        assert.equal(await frame.locator('.visualizer-view .visualizer-one-step-peek, .visualizer-view .visualizer-one-step-frames').count(), 0, 'nothing drawn in the view for it')
+        await trigger(frame).hover()
+        await peek(frame).waitFor({ timeout: 5000 })
+        assert.deepEqual(await boxes(frame), [['kehrwert', 'x = 0', 'return 1 / 0', false]], 'kehrwert\'s box at the error')
+        assert.match(await peek(frame).innerText(), /ZeroDivisionError: division by zero/, 'with the error')
+        await away(page, frame)
+        // The footer's entry behaves the same way.
+        await frame.locator('.visualizer-globals .locals-row[data-name="kehrwert"]').hover()
+        await frame.locator('.visualizer-globals-peek').waitFor({ timeout: 5000 })
+        await away(page, frame)
+        // Focus opens it too.
+        await trigger(frame).focus()
+        await peek(frame).waitFor({ timeout: 5000 })
+        await trigger(frame).press('Escape')
+        await peek(frame).waitFor({ state: 'detached', timeout: 5000 })
+        // Only on that step.
+        await frame.getByRole('button', { name: 'Vorheriger Schritt' }).click()
+        assert.equal(await frame.locator('.visualizer-view > .visualizer-canvas [data-one-step]').count(), 0, 'not on the step before')
+
+        // In every view, the same boxes.
+        for (const view of ['Ersetzung', 'Baum', 'Kasten mit Bäumen']) {
+          await showView(frame, view)
+          await last(frame)
+          await away(page, frame)
+          await trigger(frame).hover()
+          await peek(frame).waitFor({ timeout: 5000 })
+          assert.deepEqual(await boxes(frame), [['kehrwert', 'x = 0', 'return 1 / 0', false]], `the box in «${view}»`)
+        }
+        await away(page, frame)
+
+        // The stack: countdown(3) fails at depth 4, its four boxes nested.
+        await visualize(page, frame, sources.countdown)
+        await showView(frame, 'Kasten')
+        await last(frame)
+        await trigger(frame).hover()
+        await peek(frame).waitFor({ timeout: 5000 })
+        assert.deepEqual(await boxes(frame), [
+          ['countdown', 'n = 3', null, false], ['countdown', 'n = 2', null, true], ['countdown', 'n = 1', null, true],
+          ['countdown', 'n = 0', 'return 10 / 0 + countdown(n - 1)', true],
+        ], 'four boxes, one in the other, the innermost failing')
+        assert.equal(await peek(frame).locator('.frame-box .frame-box .frame-box .frame-box').count(), 1, 'nested in call order')
+        await away(page, frame)
+        // A marked function failing in another marked one: both boxes.
+        await visualize(page, frame, sources.nested)
+        await last(frame)
+        await trigger(frame).hover()
+        await peek(frame).waitFor({ timeout: 5000 })
+        assert.deepEqual(await boxes(frame), [['aussen', 'x = 0', null, false], ['innen', 'x = 0', 'return 1 / 0', true]], 'aussen with innen inside')
+        await away(page, frame)
+
+        // P77.1: the failing line as at the error, the same text as the
+        // visualizer's own error step with the function stepped through
+        // («Kasten», the box of the failing call).
+        const ownErrorLine = async (source) => {
+          await visualize(page, frame, source.replaceAll(mark, ''))
+          await showView(frame, 'Kasten')
+          await last(frame)
+          return (await frame.locator('.visualizer-view > .visualizer-canvas .frame-box--current > .frame-code > .visual-error-line').innerText()).trim()
+        }
+        for (const [name, want] of [['kehrwert', 'return 1 / 0'], ['fakultaet', 'return 2 / 0 * fakultaet(n - 1)']]) {
+          const own = await ownErrorLine(sources[name])
+          assert.equal(own, want, `${name} stepped through: the error step's line`)
+          await visualize(page, frame, sources[name])
+          for (const view of ['Kasten', 'Ersetzung', 'Baum', 'Kasten mit Bäumen']) {
+            await showView(frame, view)
+            await last(frame)
+            await away(page, frame)
+            await trigger(frame).hover()
+            await peek(frame).waitFor({ timeout: 5000 })
+            const failing = (await boxes(frame)).at(-1)
+            assert.equal(failing[2], own, `${name} in «${view}»: the failing line as at the error`)
+            assert.equal(await peek(frame).locator('.frame-box--current .visual-error-node').count() > 0, true, `${name} in «${view}»: the failing part underlined`)
+          }
+          await away(page, frame)
+        }
+        // The pending lines of the outer frames as «Kasten» shows them.
+        await trigger(frame).hover()
+        await peek(frame).waitFor({ timeout: 5000 })
+        const pendingLines = await peek(frame).locator('.frame-box').evaluateAll((all) => all.map((box) => {
+          const line = [...box.querySelectorAll(':scope > .frame-code > .frame-line')].find((element) => element.textContent.includes('return') && element.querySelector('.frame-child-zone'))
+          if (!line) return null
+          const copy = line.cloneNode(true)
+          for (const child of copy.querySelectorAll('.frame-child-zone')) child.remove()
+          return copy.textContent.trim()
+        }))
+        assert.deepEqual(pendingLines, ['return 1.6666666666666667 *', 'return 2.0 *', 'return 3.0 *', null], 'fakultaet: the outer lines with their values, the call a box')
+        await away(page, frame)
+
+        // P77.4: a deep stack - the 3 outer boxes, «… n weitere Aufrufe von
+        // countdown(…) …» and the innermost box, scrolled into view.
+        await visualize(page, frame, sources.deep)
+        await showView(frame, 'Kasten')
+        await last(frame)
+        const started = Date.now()
+        await trigger(frame).hover()
+        await peek(frame).waitFor({ timeout: 5000 })
+        assert.ok(Date.now() - started < 3000, `the deep stack opens at once (${Date.now() - started} ms)`)
+        const marker = await peek(frame).locator('.frame-collapsed-calls-label').innerText()
+        const hidden = Number(marker.match(/(\d+) weitere Aufrufe von countdown\(…\)/)?.[1])
+        assert.ok(hidden > 100, `the hidden calls counted: «${marker}»`)
+        assert.equal(await peek(frame).locator('.frame-box').count(), 4, 'three outer boxes and the innermost')
+        assert.match(await peek(frame).innerText(), /RecursionError/, 'the innermost with the error')
+        const inView = await peek(frame).evaluate((box) => {
+          const inner = box.querySelector('.frame-box--current .visual-error-node').getBoundingClientRect()
+          const outer = box.getBoundingClientRect()
+          return inner.left >= outer.left && inner.right <= outer.right && inner.top >= outer.top && inner.bottom <= outer.bottom
+        })
+        assert.ok(inView, 'the failing line in view')
+        await away(page, frame)
+
+        // P77.2/3: what melden("Ada") printed opens from its None on every
+        // step that shows it, in every view; doppelt(4) opens nothing.
+        await visualize(page, frame, sources.printing)
+        const next = frame.getByRole('button', { name: 'Nächster Schritt' })
+        const none = frame.locator('.visualizer-view > .visualizer-canvas').getByText('None', { exact: true })
+        for (const view of ['Kasten', 'Ersetzung', 'Baum', 'Kasten mit Bäumen']) {
+          await showView(frame, view)
+          if (await frame.getByRole('button', { name: 'Erster Schritt' }).isEnabled()) await frame.getByRole('button', { name: 'Erster Schritt' }).click()
+          let hovered = 0
+          for (let more = true; more; more = await next.isEnabled() && (await next.click(), true)) {
+            const triggers = await frame.locator('.visualizer-view > .visualizer-canvas [data-one-step]').evaluateAll((all) => all.map((element) => element.textContent))
+            assert.ok(triggers.every((text) => text === 'None'), `«${view}»: only melden's None opens something (${triggers})`)
+            if (!(await none.count())) continue
+            await away(page, frame)
+            await none.first().hover()
+            await peek(frame).waitFor({ timeout: 5000 })
+            assert.equal(await peek(frame).innerText(), 'Wirkung\nAusgegeben:\nHallo Ada\nTschüss Ada', `«${view}»: «Wirkung», «Ausgegeben:» and the two lines`)
+            hovered += 1
+          }
+          await away(page, frame)
+          assert.ok(hovered >= 2, `«${view}»: hovered on ${hovered} steps`)
+        }
+        // A failing call that printed: the boxes first, then «Wirkung».
+        await visualize(page, frame, `${mark}def f(x):\n    print("vorher")\n    return 1 / x\n\nf(0)\n`)
+        await last(frame)
+        await trigger(frame).hover()
+        await peek(frame).waitFor({ timeout: 5000 })
+        assert.match(await peek(frame).innerText(), /^def f\(x=0\):[^]*ZeroDivisionError: division by zero[^]*\nWirkung\nAusgegeben:\nvorher$/, 'the error boxes, then «Wirkung»')
+        await away(page, frame)
+        console.log(`${label}: ok`)
+      } catch (error) {
+        failed += 1
+        console.error(`${label}: ${error.message}`)
+      }
+      await page.close()
+    }
+    // On an iPad: a tap opens it, another tap closes it, as the footer's.
+    {
+      const label = 'one step inside: an error, tapping'
+      const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900', 760, origin, { viewport: { width: 820, height: 1180 }, hasTouch: true, isMobile: true })
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const frame = page.frameLocator('#embed')
+      try {
+        await visualize(page, frame, sources.kehrwert)
+        await showView(frame, 'Kasten')
+        await last(frame)
+        // A second tap on the trigger, where the open box doesn't cover it
+        // (the box starts at the point tapped).
+        const tapAgain = async (locator) => {
+          const position = await locator.evaluate((element) => {
+            const rect = element.getBoundingClientRect()
+            for (const fy of [0.15, 0.85, 0.5]) for (const fx of [0.1, 0.5, 0.9]) {
+              const x = rect.left + rect.width * fx
+              const y = rect.top + rect.height * fy
+              if (element.contains(document.elementFromPoint(x, y))) return { x: x - rect.left, y: y - rect.top }
+            }
+            return null
+          })
+          assert.ok(position, 'the trigger not covered whole')
+          await locator.tap({ position })
+        }
+        const entry = frame.locator('.visualizer-globals .locals-row[data-name="kehrwert"]')
+        const footerPeek = frame.locator('.visualizer-globals-peek:not(#glp-one-step-peek)')
+        await entry.tap()
+        await footerPeek.waitFor({ timeout: 5000 })
+        await tapAgain(entry)
+        await footerPeek.waitFor({ state: 'detached', timeout: 5000 })
+        await trigger(frame).tap()
+        await peek(frame).waitFor({ timeout: 5000 })
+        assert.deepEqual(await boxes(frame), [['kehrwert', 'x = 0', 'return 1 / 0', false]], 'kehrwert\'s box at the error')
+        await tapAgain(trigger(frame))
+        await peek(frame).waitFor({ state: 'detached', timeout: 5000 })
+        // A tap elsewhere closes it, as the footer's.
+        await trigger(frame).tap()
+        await peek(frame).waitFor({ timeout: 5000 })
+        await frame.locator('.visualizer-bar').tap({ position: { x: 5, y: 5 } })
+        await peek(frame).waitFor({ state: 'detached', timeout: 5000 })
+        // melden("Ada")'s None opens by tap on the steps after its own too.
+        await visualize(page, frame, sources.printing)
+        await last(frame)
+        await frame.locator('.visualizer-view > .visualizer-canvas').getByText('None', { exact: true }).tap()
+        await peek(frame).waitFor({ timeout: 5000 })
+        assert.equal(await peek(frame).innerText(), 'Wirkung\nAusgegeben:\nHallo Ada\nTschüss Ada', 'tapped on the last step')
+        console.log(`${label}: ok`)
+      } catch (error) {
+        failed += 1
+        console.error(`${label}: ${error.message}`)
+      }
+      await page.close()
+    }
+  })
+  await testCase('p78-one-step-effect-recursion', async () => {
+    // P78.1: a call in one step that printed and failed: its boxes scroll
+    // to the error, «Wirkung» stays below them, so one hover shows both.
+    // P78.2: «Rekursion zu tief» at the innermost line for a
+    // RecursionError, for no other error.
+    const sources = {
+      printing: `${mark}def f(x):\n    print("vorher")\n    return 1 / x\n\nf(0)\n`,
+      deepPrinting: `${mark}def f(n):\n    if n == 0:\n        print("am Ende")\n    return 1 / n + f(n - 1)\n\nf(6)\n`,
+      kehrwert: `${mark}def kehrwert(x):\n    return 1 / x\n\ndef summe_kehrwerte(a, b):\n    return kehrwert(a) + kehrwert(b)\n\nprint(summe_kehrwerte(2, 0))\n`,
+      deep: `${mark}def countdown(n):\n    return countdown(n - 1)\n\nstart = 5\ncountdown(start)\n`,
+    }
+    // The error's message and every line of «Wirkung» inside the box's
+    // visible area, the box itself not scrolled.
+    const bothShown = (frame, printed) => peek(frame).evaluate((box, printed) => {
+      const inside = (element, area) => { const rect = element.getBoundingClientRect(); const outer = area.getBoundingClientRect(); return rect.height > 0 && rect.top >= outer.top - 0.5 && rect.bottom <= outer.bottom + 0.5 }
+      const frames = box.querySelector('.visualizer-one-step-frames')
+      const effect = box.querySelector('.visualizer-one-step-effect')
+      return {
+        message: inside(box.querySelector('.frame-box--current .visual-error-message'), frames) && inside(box.querySelector('.frame-box--current .visual-error-message'), box),
+        effect: effect !== null && inside(effect, box) && effect.scrollHeight <= effect.clientHeight + 0.5,
+        text: effect?.innerText,
+        boxScrolled: box.scrollTop !== 0,
+        printed,
+      }
+    }, printed)
+    const check = async (frame, printed, where) => {
+      const shown = await bothShown(frame, printed)
+      assert.ok(shown.message, `${where}: the error in sight`)
+      assert.ok(shown.effect, `${where}: «Wirkung» in sight`)
+      assert.equal(shown.text, `Wirkung\nAusgegeben:\n${printed}`, `${where}: «Wirkung» and what was printed`)
+      assert.equal(shown.boxScrolled, false, `${where}: the box itself not scrolled`)
+    }
+    const deepPrinted = 'am Ende'
+    {
+      const label = 'one step: «Wirkung» stays in sight, hovering'
+      const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900')
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const frame = page.frameLocator('#embed')
+      try {
+        for (const [name, printed] of [['printing', 'vorher'], ['deepPrinting', deepPrinted]]) {
+          await visualize(page, frame, sources[name])
+          for (const view of ['Kasten', 'Ersetzung', 'Baum', 'Kasten mit Bäumen']) {
+            await showView(frame, view)
+            await last(frame)
+            await away(page, frame)
+            await trigger(frame).hover()
+            await peek(frame).waitFor({ timeout: 5000 })
+            await check(frame, printed, `${name} in «${view}»`)
+          }
+          await away(page, frame)
+        }
+        // The deep one needs the scrolling: its boxes are taller than their part.
+        await trigger(frame).hover()
+        await peek(frame).waitFor({ timeout: 5000 })
+        assert.ok(await peek(frame).locator('.visualizer-one-step-frames').evaluate((part) => part.scrollHeight > part.clientHeight && part.scrollTop > 0), 'the deep boxes scrolled within their part')
+        await away(page, frame)
+
+        // P78.2: block 7 has the note at the innermost line, in every view;
+        // block 4 (ZeroDivisionError) has none.
+        await visualize(page, frame, sources.deep)
+        for (const view of ['Kasten', 'Ersetzung', 'Baum', 'Kasten mit Bäumen']) {
+          await showView(frame, view)
+          await last(frame)
+          await away(page, frame)
+          await trigger(frame).hover()
+          await peek(frame).waitFor({ timeout: 5000 })
+          const notes = await peek(frame).locator('.visual-error-line-note').evaluateAll((all) => all.map((note) => [note.innerText, note.closest('.frame-line').classList.contains('visual-error-line'), note.closest('.frame-box').classList.contains('frame-box--current')]))
+          assert.deepEqual(notes, [['Rekursion zu tief', true, true]], `countdown in «${view}»: the note at the innermost line`)
+          assert.ok(await peek(frame).locator('.visual-error-line-note').evaluate((note) => { const rect = note.getBoundingClientRect(); const box = note.closest('#glp-one-step-peek').getBoundingClientRect(); return rect.left >= box.left && rect.right <= box.right && rect.top >= box.top && rect.bottom <= box.bottom }), `countdown in «${view}»: the note in sight`)
+        }
+        await away(page, frame)
+        await visualize(page, frame, sources.kehrwert)
+        await showView(frame, 'Kasten')
+        await last(frame)
+        await trigger(frame).hover()
+        await peek(frame).waitFor({ timeout: 5000 })
+        assert.equal(await peek(frame).locator('.visual-error-line-note').count(), 0, 'kehrwert: no note for a ZeroDivisionError')
+        assert.equal(await frame.locator('.visual-error-line-note').count(), 0, 'nor anywhere else')
+        await away(page, frame)
+        console.log(`${label}: ok`)
+      } catch (error) {
+        failed += 1
+        console.error(`${label}: ${error.message}`)
+      }
+      await page.close()
+    }
+    {
+      const label = 'one step: «Wirkung» stays in sight, tapping'
+      const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900', 760, origin, { viewport: { width: 820, height: 1180 }, hasTouch: true, isMobile: true })
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const frame = page.frameLocator('#embed')
+      try {
+        for (const [name, printed] of [['printing', 'vorher'], ['deepPrinting', deepPrinted]]) {
+          await visualize(page, frame, sources[name])
+          await showView(frame, 'Kasten')
+          await last(frame)
+          await trigger(frame).tap()
+          await peek(frame).waitFor({ timeout: 5000 })
+          await check(frame, printed, `${name}, tapped`)
+          await frame.locator('.visualizer-bar').tap({ position: { x: 5, y: 5 } })
+          await peek(frame).waitFor({ state: 'detached', timeout: 5000 })
+        }
+        console.log(`${label}: ok`)
+      } catch (error) {
+        failed += 1
+        console.error(`${label}: ${error.message}`)
+      }
+      await page.close()
+    }
+  })
+  await testCase('p79-recursion-note-error-step', async () => {
+    // P79: a recursion stepped through that ends in a RecursionError has
+    // «Rekursion zu tief» at the end of the innermost failing line of the
+    // visualizer's own error step, in every view; no other error has it.
+    const label = 'the error step: «Rekursion zu tief»'
+    const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const frame = page.frameLocator('#embed')
+    const notes = () => frame.locator('.visualizer-view > .visualizer-canvas .visual-error-line-note').evaluateAll((all) => all.map((note) => {
+      const line = note.closest('.frame-line')
+      const box = line.getBoundingClientRect()
+      const rect = note.getBoundingClientRect()
+      return [note.innerText, line.classList.contains('visual-error-line'), line.querySelector('.visual-error-node') !== null, Math.abs(rect.top + rect.height / 2 - (box.top + box.height / 2)) < box.height / 2]
+    }))
+    try {
+      // Block 7 with countdown stepped through (unticked in the menu).
+      await visualize(page, frame, `def countdown(n):\n    return countdown(n - 1)\n\nstart = 5\ncountdown(start)\n`)
+      for (const view of ['Kasten', 'Ersetzung', 'Baum', 'Kasten mit Bäumen']) {
+        await showView(frame, view)
+        await last(frame)
+        assert.deepEqual(await notes(), [['Rekursion zu tief', true, true, true]], `countdown in «${view}»: the note at the failing line`)
+        assert.match(await frame.locator('.visualizer-view').innerText(), /Die Funktion ruft sich immer wieder selbst auf/, `countdown in «${view}»: the hint stays`)
+        await frame.getByRole('button', { name: 'Vorheriger Schritt' }).click()
+        assert.equal((await notes()).length, 0, `countdown in «${view}»: not before the error step`)
+      }
+      // Block 4, its error step: no note, with kehrwert marked or not.
+      for (const source of [`${mark}def kehrwert(x):\n    return 1 / x\n\ndef summe_kehrwerte(a, b):\n    return kehrwert(a) + kehrwert(b)\n\nprint(summe_kehrwerte(2, 0))\n`, `def kehrwert(x):\n    return 1 / x\n\ndef summe_kehrwerte(a, b):\n    return kehrwert(a) + kehrwert(b)\n\nprint(summe_kehrwerte(2, 0))\n`]) {
+        await visualize(page, frame, source)
+        for (const view of ['Kasten', 'Ersetzung', 'Baum', 'Kasten mit Bäumen']) {
+          await showView(frame, view)
+          await last(frame)
+          assert.match(await frame.locator('.visualizer-view').innerText(), /ZeroDivisionError/, `kehrwert in «${view}»: at the error`)
+          assert.equal((await notes()).length, 0, `kehrwert in «${view}»: no note`)
+        }
+      }
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+    await page.close()
+  })
+  await testCase('p74b-output-leading-spaces', async () => {
+    // P74 B (P59.2): a Run's output keeps its first line's leading spaces,
+    // and the lines after it stay as printed. The run's final output
+    // replaces what was streamed while it ran, so it's read once the run is
+    // over: the console takes a REPL input only then.
+    {
+      const page = await openEmbed({})
+      const frame = page.frameLocator('#embed')
+      try {
+        await page.evaluate((source) => window.send('run', source), 'print("  a")\nprint("b")\nprint("    c  d")\nprint(" e")\n')
+        await frame.locator('.console').getByText('c  d').waitFor({ timeout: 60000 })
+        await enterRepl(frame, '"fertig"')
+        await frame.locator('.console').getByText("'fertig'").waitFor({ timeout: 30000 })
+        assert.equal(await frame.locator('.console > pre').first().textContent(), '  a\nb\n    c  d\n e', 'the output as Python printed it')
+        console.log('a Run\'s output keeps its first line\'s leading spaces: ok')
       } catch (error) {
         failed += 1
         console.error(error.message)

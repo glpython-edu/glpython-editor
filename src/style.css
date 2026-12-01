@@ -224,6 +224,19 @@
 .visualizer-globals-value-text { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .visualizer-globals-peek .full-value-cut { margin: 6px 0 0; }
 .visualizer-globals-peek .full-value-tree { margin-top: 8px; }
+/* The step of a call evaluated in one step opens what happened inside (P76), like the footer's entries: nothing shows until it is opened. */
+.visualizer-canvas [data-one-step] { cursor: default; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.visualizer-canvas [data-one-step]:focus-visible { outline: 2px solid var(--glp-accent); outline-offset: 1px; }
+.visualizer-one-step-peek .frame-box { margin-left: 0; }
+.visualizer-one-step-peek .frame-box .frame-box { margin-left: 4px; }
+.visualizer-one-step-peek .frame-box--current > .frame-vars { position: static; }
+.visualizer-one-step-frames + .visualizer-one-step-effect { margin-top: 10px; }
+.visualizer-one-step-peek--split { display: flex; flex-direction: column; overflow: hidden; }
+.visualizer-one-step-peek--split > .visualizer-one-step-frames { flex: 0 1000 auto; min-height: 52px; overflow: auto; overscroll-behavior: contain; }
+/* «Wirkung» gives way only once the boxes are down to the failing line. */
+.visualizer-one-step-peek--split > .visualizer-one-step-effect { flex: 0 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.visualizer-one-step-heading { font: 600 13px/1.3 var(--glp-font-ui); }
+.visualizer-one-step-label { margin-top: 2px; color: var(--glp-text-muted); font: 12px/1.3 var(--glp-font-ui); }
 .visualizer-canvas { position: relative; }
 /* Steps drawn only to measure their height (compact hosts, see
    steadyHeightCandidates): laid out at the canvas's width, never shown. */
@@ -357,6 +370,7 @@
 
 .visual-error-line { background: var(--glp-error-bg); }
 .visual-error-node { color: var(--glp-error) !important; background: var(--glp-error-bg); outline: 1.5px solid var(--glp-error); outline-offset: -1px; border-radius: var(--glp-radius); }
+.visual-error-line-note { margin-left: 2ch; color: var(--glp-error); font: 600 13px/1.5 var(--glp-font-ui); white-space: nowrap; }
 .visual-error-message { padding: 2px 8px 4px; color: var(--glp-error); font: 600 13px/1.5 var(--glp-font-code); white-space: pre-wrap; }
 .output-error { color: var(--glp-error); }
 
@@ -410,13 +424,17 @@
    copy button. */
 .visualizer-options { position: relative; }
 .visualizer-options-button { padding: 4px 10px; font-size: 13px; white-space: nowrap; }
-.visualizer-options-menu { position: absolute; top: calc(100% + 4px); right: 0; z-index: 20; min-width: 220px; padding: 4px; background: var(--glp-bg); border: 1px solid var(--glp-border); border-radius: var(--glp-radius); box-shadow: 0 8px 20px rgba(0, 0, 0, .12); }
+.visualizer-options-menu { overflow-y: auto; position: absolute; top: calc(100% + 4px); right: 0; z-index: 20; min-width: 220px; padding: 4px; background: var(--glp-bg); border: 1px solid var(--glp-border); border-radius: var(--glp-radius); box-shadow: 0 8px 20px rgba(0, 0, 0, .12); }
 .visualizer-options-item { width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 0; border-radius: var(--glp-radius); color: var(--glp-text); background: transparent; font: 14px/1.3 var(--glp-font-ui); text-align: left; white-space: nowrap; cursor: pointer; }
 .visualizer-options-item:hover:not(:disabled) { color: var(--glp-accent); background: var(--glp-surface); }
 .visualizer-options-item:focus-visible { outline-offset: -2px; }
 .visualizer-options-item:disabled { opacity: .5; cursor: not-allowed; }
 .visualizer-options-check { width: 14px; height: 14px; flex-shrink: 0; display: inline-grid; place-items: center; border: 1.5px solid var(--glp-border-control); border-radius: 3px; }
 .visualizer-options-item[aria-checked="true"] .visualizer-options-check { background: var(--glp-accent); border-color: var(--glp-accent); }
+.visualizer-options-heading { padding: 8px 10px 2px; color: var(--glp-text-muted); font: 12px/1.3 var(--glp-font-ui); }
+.visualizer-options-name { font-family: var(--glp-font-code); }
+/* The functions under «Schritt für Schritt»: indented by a checkbox and its gap, so they read as the heading's group (P76). */
+.visualizer-options-group .visualizer-options-item { padding-left: 32px; }
 .visualizer-options-item[aria-checked="true"] .visualizer-options-check::after { content: ""; width: 4px; height: 8px; margin-top: -2px; border: solid var(--glp-on-accent); border-width: 0 2px 2px 0; transform: rotate(45deg); }
 .visualizer-mode { display: inline-flex; padding: 2px; background: var(--glp-bg); border: 1px solid var(--glp-border-control); border-radius: var(--glp-radius); }
 .visualizer-mode button { padding: 3px 10px; color: var(--glp-text); background: transparent; border: 0; border-radius: var(--glp-radius); font: 600 13px/1.4 var(--glp-font-ui); cursor: pointer; }

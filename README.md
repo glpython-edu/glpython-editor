@@ -254,6 +254,70 @@ scrolls as in `listTree` (root in the middle, hints at the edges, arrow keys).
 The steps come from `treeModeSteps`, the trees from `buildExpressionTree`
 (`src/treeMode.ts`); `npm run test:tree` checks them on traces of the runtime.
 
+### Functions in one step (P75)
+
+Every function the traced program defines is stepped through, unless the line
+directly above its `def` (or above its first decorator) is exactly
+
+```python
+# Visualizer: in einem Schritt
+def ist_ausgewertet(baum):
+    ...
+```
+
+Then its calls are evaluated in one step, as a library function's: the call
+becomes its value, with no box and no pending step, and the steps of its body
+and of the functions it calls are left out. What it prints still happens. An
+error inside it shows at the call, and the traceback ends there. Nothing else
+marks a function: not the docstring, not a comment elsewhere. Call boxes hide
+the comment, as they hide every comment, and `help()` and the doctests don't
+see it.
+
+«⋯ Optionen» has a section **Schritt für Schritt** (`visualizerStepByStep`)
+with one checkbox per function of the traced program, in the order of its
+`def`s. A nested function or a method is named with what is around it
+(`aussen.innen`, `Baum.tiefe`). A ticked function is stepped through, and the
+marked ones start unticked; library and imported functions aren't listed.
+Changing a checkbox traces the same program again and keeps the step in the
+same call where it can. The choices hold until the page is reloaded, also for
+the next visualization; then the marks apply again. Steps as images use them
+too.
+
+**What happened inside (P76–P78).** A call evaluated in one step that failed
+or printed opens what it did, the way the footer's entries open a definition:
+hover over it, tap it or focus it, and a box opens over the code.
+- **Where it opens:** on every step that shows the call's value, and on the
+  error step.
+- **After an error:** the box shows the calls from that call down to the
+  error, one inside the other as «Kasten» draws them, at the moment of the
+  error. Each box has its variables and its line in that state, with the
+  values computed so far in place (`return 2 / 0 * fakultaet(n - 1)`). The
+  innermost box has the failing part underlined and Python's message. For a
+  `RecursionError` its failing line ends in **«Rekursion zu tief»**
+  (`visualizerRecursionTooDeep`), as does the failing line of the
+  visualizer's own error step for a recursion stepped through (P79).
+- **A deep stack** looks like deep recursion in «Kasten»: the three outer
+  boxes, «… n weitere Aufrufe von f(…) …», then the innermost box. The open
+  box scrolls itself to the innermost one.
+- **What it printed** follows under **«Wirkung»** (`visualizerEffect`) with
+  the label **«Ausgegeben:»** (`visualizerPrinted`), after the boxes if there
+  are any. With both, only the boxes scroll and «Wirkung» stays in sight
+  below them; where the box is too short for both, the boxes keep about the
+  failing line and «Wirkung» scrolls too.
+- **Nothing to open:** a call that neither failed nor printed opens nothing,
+  and nothing shows before the box is opened.
+
+The runtime gives this as the step's `oneStep`.
+- `output` is `[start, end)` in the trace's output.
+- `frames` (only on the error step) lists, outermost first, each frame's:
+  - function, parameters, variables and failing node;
+  - `substitutions` and `annotations`, what its box shows in place.
+
+  The runtime keeps these in `_glpython_muted_states` while the body runs
+  muted.
+- `oneStepFrameTrace` turns the frames into a trace of their own, which
+  `Frame` draws.
+
 ### Lists and long values
 
 Indexing a variable is one step to the element, in both modes:

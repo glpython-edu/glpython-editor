@@ -121,6 +121,13 @@ self.requestInputFromMainThread = requestInputFromMainThread
 
 
 
+// The visualizer menu's choices for the next trace (P75): which of the
+// program's functions are stepped through ({name: true}) or evaluated in one
+// step ({name: false}), over what the source marks.
+function setStepChoices(pyodide, choices) {
+  callPython(pyodide, '_glpython_set_step_choices', JSON.stringify(choices ?? {}))
+}
+
 // Output and values compared with what they were the first time, except
 // where Python itself varies between runs: object addresses in default reprs.
 const replayComparable = (text) => text.replace(/ at 0x[0-9a-f]+>/g, ' at 0x…>')
@@ -227,7 +234,10 @@ async function runProgram(project) {
     callPython(pyodide, '_glpython_run_project', `/${project.mainFile}`)
     lastRunOutcome = runOutput
     const graphicsJson = callPython(pyodide, '_glpython_graphics_json')
-    self.postMessage({ type: 'result', output: runOutput.trim(), graphics: JSON.parse(String(graphicsJson)) })
+    // Without the line break after the last line (each printed line ends in
+    // one, see setStdout) and trailing empty lines, but with the first line's
+    // leading spaces, as Python printed them (P74 B).
+    self.postMessage({ type: 'result', output: runOutput.trimEnd(), graphics: JSON.parse(String(graphicsJson)) })
     return true
   } catch (error) {
     // What the program printed, then Python's traceback as CPython shows
@@ -304,6 +314,7 @@ self.onmessage = async (event) => {
   if (event.data.type === 'run-visual-repl') {
     try {
       const pyodide = await getPyodide()
+      setStepChoices(pyodide, event.data.stepChoices)
       // Nothing may have been run or visualized yet in this worker.
       if (!pyodide.FS.analyzePath('/gturtle.py').exists) pyodide.FS.writeFile('/gturtle.py', turtleModule)
       const fromTests = event.data.namespace === 'test'
@@ -324,6 +335,7 @@ self.onmessage = async (event) => {
     const entryId = event.data.id
     try {
       const pyodide = await getPyodide()
+      setStepChoices(pyodide, event.data.stepChoices)
       const result = await replayReplEntry(pyodide, entryId)
       self.postMessage(result.note
         ? { type: 'repl-replay-note', id: entryId, note: result.note }
@@ -338,6 +350,7 @@ self.onmessage = async (event) => {
     try {
       const pyodide = await getPyodide()
       await mountProjectFiles(pyodide, event.data.project.files)
+      setStepChoices(pyodide, event.data.stepChoices)
       const pythonPaths = Object.keys(event.data.project.files).filter((path) => path.endsWith('.py'))
       const resultJson = callPython(pyodide, '_glpython_run_visual', event.data.project.mainFile, JSON.stringify(pythonPaths))
       const result = JSON.parse(String(resultJson))

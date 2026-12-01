@@ -16,6 +16,29 @@ import type { ValueTree } from './treeLayout'
 // traceback line as its label/valueText.
 export type TraceStepKind = 'eval' | 'exec' | 'branch' | 'loop-iter' | 'call-enter' | 'call-pending' | 'error'
 
+// One call inside a call evaluated in one step that failed (P76), as a box
+// would show it at the moment of the error: its parameters' values at the
+// call, its variables, and where it failed - the call of the next frame, or
+// in the innermost frame the node that raised.
+export type OneStepFrame = {
+  func: string
+  funcDefNodeId: number
+  funcDefPath: string
+  paramAnnotations: Array<ParamAnnotation>
+  locals: Record<string, string>
+  // What the frame shows in place at that moment (P77): [node id, value
+  // text], and its loop variables' annotations.
+  substitutions?: Array<[number, string]>
+  annotations?: Array<[number, string]>
+  path: string
+  nodeId: number
+  line: number
+  endLine: number
+  col: number
+  endCol: number
+}
+export type OneStepInside = { frames?: OneStepFrame[]; output?: [number, number] }
+
 export type ParamAnnotation = [number, string, string, [number, number, number, number]?]
 
 export type TraceStep = {
@@ -108,6 +131,12 @@ export type TraceStep = {
   // and [name node id, value text] for the call's own variables read in it.
   returnNodeId?: number | null
   returnNames?: Array<[number, string]>
+  // On the step of a call evaluated in one step (P75) - its "eval" step, or
+  // the "error" step at the call when it failed (P76): what happened inside,
+  // which the step opens like the footer's entries. `frames` (only after an
+  // error): the calls from it down to where it failed, outermost first.
+  // `output`: what it printed, [start, end) in the trace's output.
+  oneStep?: OneStepInside
   // On an "if" statement's "branch" step: its condition with the names
   // replaced by their values, e.g. "2 == 0".
   conditionText?: string | null
@@ -180,6 +209,80 @@ export type TraceResult = {
   // The functions the traced file didn't define, by their panel text
   // ("function@parser.py#parse"): what they do, not how (P62).
   functions?: Record<string, ImportedFunction>
+  // The functions the traced program defines, in the order of their "def"s
+  // (a nested one or a method named with what is around it, "Baum.tiefe"),
+  // and whether the source marks it for one step (P75).
+  stepFunctions?: StepFunction[]
+}
+
+export type StepFunction = { name: string; marked: boolean }
+
+// Where a step is, in terms that survive tracing the program again with
+// other functions evaluated in one step (P75): its frame as the chain of
+// calls leading to it (each call by its function, its call site and which
+// of that function's calls from that site it is in the frame around it),
+// and the step within that frame by its node, kind and occurrence.
+export type StepPosition = { calls: string[]; nodeId: number; kind: TraceStepKind; occurrence: number; last: boolean }
+
+function framePaths(trace: TraceStep[]): Map<number, string[]> {
+  const paths = new Map<number, string[]>([[0, []]])
+  const counts = new Map<string, number>()
+  for (const step of trace) {
+    if (step.kind !== 'call-enter') continue
+    const parent = paths.get(step.parentFrameId ?? 0) ?? []
+    const site = `${parent.join('/')}|${step.func}@${step.nodeId}`
+    const count = counts.get(site) ?? 0
+    counts.set(site, count + 1)
+    paths.set(step.frameId, [...parent, `${step.func}@${step.nodeId}#${count}`])
+  }
+  return paths
+}
+
+export function stepPosition(trace: TraceStep[], stepNumber: number): StepPosition | null {
+  const index = trace.findIndex((step) => step.step === stepNumber)
+  if (index === -1) return null
+  const step = trace[index]
+  const occurrence = trace.slice(0, index).filter((other) => other.frameId === step.frameId && other.nodeId === step.nodeId && other.kind === step.kind).length
+  return { calls: framePaths(trace).get(step.frameId) ?? [], nodeId: step.nodeId, kind: step.kind, occurrence, last: index === trace.length - 1 }
+}
+
+// The step of a new trace closest to `position`: the same step if its frame
+// is still there; else, in the deepest frame of the chain still there, the
+// step that evaluates the call now taken in one step; else that frame's
+// start. The last step stays the last.
+export function stepAtPosition(trace: TraceStep[], position: StepPosition): number | null {
+  if (trace.length === 0) return null
+  const byPath = new Map([...framePaths(trace)].map(([frameId, path]) => [path.join('/'), frameId]))
+  let depth = position.calls.length
+  while (depth > 0 && !byPath.has(position.calls.slice(0, depth).join('/'))) depth -= 1
+  const frameId = byPath.get(position.calls.slice(0, depth).join('/')) ?? 0
+  const inFrame = trace.filter((step) => step.frameId === frameId)
+  const start = trace.find((step) => step.kind === 'call-enter' && step.frameId === frameId) ?? trace[0]
+  if (depth === position.calls.length) {
+    const same = inFrame.filter((step) => step.nodeId === position.nodeId && step.kind === position.kind)
+    const found = same[position.occurrence]
+    if (found) return found.step
+    if (position.last) return trace[trace.length - 1].step
+    return (same[same.length - 1] ?? start).step
+  }
+  const match = /@(-?\d+)#(\d+)$/.exec(position.calls[depth])
+  if (match) {
+    const evaluations = inFrame.filter((step) => step.kind === 'eval' && step.nodeId === Number(match[1]))
+    const found = evaluations[Number(match[2])] ?? evaluations[evaluations.length - 1]
+    if (found) return found.step
+  }
+  return start.step
+}
+
+// The index in a mode's steps that shows trace step `stepNumber`: that step,
+// or the last one before it the mode shows.
+export function indexShowingStep(steps: TraceStep[], stepNumber: number): number {
+  let found = -1
+  for (let index = 0; index < steps.length; index += 1) {
+    if (steps[index].step === stepNumber && !steps[index].treePhase) return index
+    if (steps[index].step <= stepNumber) found = index
+  }
+  return found
 }
 
 // A function imported from a library, another file or the standard library:
@@ -1103,4 +1206,73 @@ export function hasEvaluationChain(trace: TraceStep[], ast: Record<string, AstFi
   for (const s of trace) if (s.kind === 'call-enter') enterByFrame.set(s.frameId, s)
   const statement = rootStatementOf(step, enterByFrame, rootPath, ast[rootPath], nodeIndexByFile)
   return statement !== null && chainExpressionOf(statement) !== null
+}
+
+// The frames of a failing call evaluated in one step (P76) as a trace of
+// their own, for Frame to draw them as boxes at the moment of the error: a
+// call-enter step per frame, anchored at the previous frame's failing node,
+// then the error step in the innermost frame. Frame ids from FIRST on, so
+// they can't be taken for the trace's own.
+export const ONE_STEP_FIRST_FRAME_ID = 1_000_000
+// Whether the step of a call evaluated in one step has anything to open.
+export function oneStepHasInside(step: TraceStep): boolean {
+  return (step.oneStep?.frames?.length ?? 0) > 0 || step.oneStep?.output !== undefined
+}
+export function oneStepFrameTrace(errorStep: TraceStep): TraceStep[] | null {
+  const frames = errorStep.oneStep?.frames
+  if (!frames || frames.length === 0) return null
+  const base = { stdoutLen: 0, graphicsLen: 0, resetNodeIds: [], annotateNodeId: null, annotateText: null, argSources: [], closesFrameId: null, lookupName: null, lookupFrameId: null, valueText: null }
+  const steps: TraceStep[] = frames.map((frame, index) => {
+    const anchor = index === 0 ? errorStep : frames[index - 1]
+    return {
+      ...base,
+      step: index,
+      path: anchor.path,
+      func: frame.func,
+      line: anchor.line,
+      endLine: anchor.endLine,
+      col: anchor.col,
+      endCol: anchor.endCol,
+      kind: 'call-enter',
+      label: `def ${frame.func}(...)`,
+      nodeId: anchor.nodeId,
+      locals: frame.locals,
+      frameId: ONE_STEP_FIRST_FRAME_ID + index,
+      parentFrameId: index === 0 ? 0 : ONE_STEP_FIRST_FRAME_ID + index - 1,
+      funcDefNodeId: frame.funcDefNodeId,
+      funcDefPath: frame.funcDefPath,
+      paramAnnotations: frame.paramAnnotations,
+    }
+  })
+  // What each frame shows in place (P77): its values as eval steps, its
+  // loop variables as loop-iter steps, after all call-enter steps. On line
+  // 0, so no line reads as executed.
+  frames.forEach((frame, index) => {
+    const frameId = ONE_STEP_FIRST_FRAME_ID + index
+    const at = { ...base, path: frame.funcDefPath, func: frame.func, line: 0, endLine: 0, col: 0, endCol: 0, locals: {}, frameId, parentFrameId: null, funcDefNodeId: null, funcDefPath: null, paramAnnotations: [] }
+    for (const [nodeId, text] of frame.substitutions ?? []) steps.push({ ...at, step: steps.length, kind: 'eval', label: '', nodeId, valueText: text })
+    for (const [nodeId, text] of frame.annotations ?? []) steps.push({ ...at, step: steps.length, kind: 'loop-iter', label: '', nodeId, annotateNodeId: nodeId, annotateText: text })
+  })
+  const innermost = frames[frames.length - 1]
+  steps.push({
+    ...base,
+    step: steps.length,
+    path: innermost.path,
+    func: innermost.func,
+    line: innermost.line,
+    endLine: innermost.endLine,
+    col: innermost.col,
+    endCol: innermost.endCol,
+    kind: 'error',
+    label: errorStep.label,
+    valueText: errorStep.label,
+    nodeId: innermost.nodeId,
+    locals: innermost.locals,
+    frameId: ONE_STEP_FIRST_FRAME_ID + frames.length - 1,
+    parentFrameId: null,
+    funcDefNodeId: null,
+    funcDefPath: null,
+    paramAnnotations: [],
+  })
+  return steps
 }

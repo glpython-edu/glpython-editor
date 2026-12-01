@@ -5,7 +5,7 @@ import type { Monaco, OnMount } from '@monaco-editor/react'
 import { AlertTriangle, BookOpen, Copy, Square, FileCode2, FlaskConical, Images, Lock, PanelRightClose, PanelRightOpen, ChevronLeft, ChevronRight, Ellipsis, Play, RotateCcw, SkipBack, SkipForward, Sparkles, SquareTerminal, Terminal, Workflow, X } from 'lucide-react'
 import { projectImportsGturtle, type Project } from './project'
 import { GraphicsWindow, type TurtleCommand } from './GraphicsWindow'
-import { buildAnnotationsUpTo, buildEvaluationChain, buildExecutedLinesUpTo, buildLocalsUpTo, buildSubstitutionsUpTo, collapseDeepCallChain, globalDefinitionSource, traceHasGlobals, withSessionGlobals, hasEvaluationChain, fullValuesUpTo, valueTreesUpTo, hiddenRangesWithin, removedLines, computeLineOffsets, computeOpenFramesUpTo, indexAstNodes, lineNumberAtOffset, locateNodeRenderedRange, nodeRange, renderFrameSource, substitutionModeSteps, type AstNode, type CollapsedCalls, type FullValue, type ImportedFunction, type OpenFrame, type BoxReason, type TraceResult, type TraceStep, type VisualizerMode, type CallDisplay } from './visualizer'
+import { buildAnnotationsUpTo, buildEvaluationChain, buildExecutedLinesUpTo, buildLocalsUpTo, buildSubstitutionsUpTo, collapseDeepCallChain, globalDefinitionSource, traceHasGlobals, withSessionGlobals, hasEvaluationChain, fullValuesUpTo, valueTreesUpTo, hiddenRangesWithin, removedLines, computeLineOffsets, computeOpenFramesUpTo, indexAstNodes, lineNumberAtOffset, locateNodeRenderedRange, nodeRange, renderFrameSource, substitutionModeSteps, indexShowingStep, stepAtPosition, oneStepFrameTrace, oneStepHasInside, ONE_STEP_FIRST_FRAME_ID, stepPosition, type StepPosition, type AstNode, type CollapsedCalls, type FullValue, type ImportedFunction, type OpenFrame, type BoxReason, type TraceResult, type TraceStep, type VisualizerMode, type CallDisplay } from './visualizer'
 import { tokenizePythonFragment, tokenizePythonLines } from './pyHighlight'
 import { GLPYTHON_PYTHON, registerGlpythonPython } from './pythonLanguage'
 import { defineGlpythonTheme, GLPYTHON_THEME } from './monacoTheme'
@@ -82,6 +82,12 @@ type CoreStrings = {
   // a box in the substitution mode: the text after the function's name, e.g.
   // "has local variables – the call is shown as a box."
   visualizerTrees?: string
+  visualizerStepByStep?: string
+  // The opened box of a call evaluated in one step (P77): the heading of
+  // what it did (the course's «Wirkung») and the label above what it printed.
+  visualizerEffect?: string
+  visualizerPrinted?: string
+  visualizerRecursionTooDeep?: string
   // A Markdown tab's switch (with the host's renderMarkdown): its label, and
   // the file as a page or as its text.
   markdownViewLabel?: string
@@ -697,6 +703,10 @@ function useVisualizerPeek<P>(frameRef: { current: HTMLElement | null }, keepsOp
   const peekRef = useRef<HTMLDivElement>(null)
   const [peek, setPeek] = useState<PeekAt<P> | null>(null)
   const timerRef = useRef<number | null>(null)
+  // When a trigger was last pressed: the focus that follows a press (on a
+  // touch screen after the tap, from its compatibility mousedown) is the
+  // press's, so a second tap that closed the box doesn't open it again.
+  const pressedRef = useRef<{ key: string; at: number } | null>(null)
   const keepsOpenRef = useRef(keepsOpen)
   useLayoutEffect(() => { keepsOpenRef.current = keepsOpen })
   const clearTimer = () => { if (timerRef.current !== null) { window.clearTimeout(timerRef.current); timerRef.current = null } }
@@ -744,11 +754,14 @@ function useVisualizerPeek<P>(frameRef: { current: HTMLElement | null }, keepsOp
     onPointerLeave: (event: ReactPointerEvent) => { if (event.pointerType !== 'touch') later(GLOBALS_PEEK_CLOSE_DELAY, () => setPeek(null)) },
     onPointerDown: (event: ReactPointerEvent) => {
       clearTimer()
+      pressedRef.current = { key, at: event.timeStamp }
       if (event.pointerType === 'touch' && peek?.key === key) { setPeek(null); return }
       setPeek({ key, x: event.clientX, y: event.clientY, payload })
     },
-    onFocus: (event: { currentTarget: HTMLElement }) => {
+    onFocus: (event: { currentTarget: HTMLElement; timeStamp: number }) => {
       if (peek?.key === key) return
+      const pressed = pressedRef.current
+      if (pressed && pressed.key === key && event.timeStamp - pressed.at < 1000) return
       const rect = event.currentTarget.getBoundingClientRect()
       setPeek({ key, x: rect.left, y: rect.top, payload })
     },
@@ -849,6 +862,25 @@ function GlobalsFooter({ entries, reserveEntries, valueKindLabels, definitionOf,
       {peekContent && <div className="visualizer-globals-peek" id={peekId} {...boxProps}>{peekContent}</div>}
     </>
   )
+}
+
+// Where the step of a call evaluated in one step shows that call (P76): in a
+// tree its node, else its value just put in its place, or at an error the
+// failing call marked - in the frame (box or inline call) the step ran in,
+// not in the ghost of a box just closed.
+function oneStepTriggers(canvas: HTMLElement, step: TraceStep, treeMode: boolean): HTMLElement[] {
+  const shown = (element: Element) => element.closest('.visual-closing-box-ghost') === null
+  if (treeMode) {
+    const key = treeKeyOf(step)
+    const nodes = key ? [...canvas.querySelectorAll<HTMLElement>(`[data-tree-key="${CSS.escape(key)}"]`)].filter(shown) : []
+    if (nodes.length > 0) return nodes
+  }
+  const inFrame = (element: Element) => {
+    const host = element.closest('[data-frame-id], [data-inline-frame-id]')
+    return host !== null && Number(host.getAttribute('data-inline-frame-id') ?? host.getAttribute('data-frame-id')) === step.frameId
+  }
+  const selector = step.kind === 'error' ? '.visual-error-node' : `.visual-substituted-value[data-annotation-node-id="${step.nodeId}"]`
+  return [...canvas.querySelectorAll<HTMLElement>(selector)].filter((element) => shown(element) && inFrame(element))
 }
 
 function GlobalsPeekTree({ tree, label }: { tree: ValueTree; label: string }) {
@@ -1071,6 +1103,9 @@ type FrameProps = {
   // Only the module frame: a note shown under one of its lines (the doctest
   // expectation next to a failing example's final value).
   finalNote?: { line: number; text: string } | null
+  // A short note at the end of the failing line («Rekursion zu tief» for a
+  // RecursionError: in a one-step call's box, P78, and the error step, P79).
+  errorLineNote?: string | null
   // The hint shown below the error message (an ErrorHintNote), if any.
   errorHint?: ReactNode
 }
@@ -1088,7 +1123,7 @@ type FrameProps = {
 // call site - real DOM in normal flow, so surrounding text/lines reflow
 // automatically.
 function Frame(props: FrameProps) {
-  const { frameId, path, scope, errorHint, openFrames, nodeIndexByFile, visualSources, trace, uptoStep, currentStep, nextStep, monaco, valueKindLabels, hiddenRanges, declareTarget, pendingCallLocals, errorStep, collapsedCalls, collapsedCallsLabel, substitutionMode, boxHint, insideBox, inlineMarkClass, activeHost, errorHost, finalNote, trees } = props
+  const { frameId, path, scope, errorHint, openFrames, nodeIndexByFile, visualSources, trace, uptoStep, currentStep, nextStep, monaco, valueKindLabels, hiddenRanges, declareTarget, pendingCallLocals, errorStep, collapsedCalls, collapsedCallsLabel, substitutionMode, boxHint, insideBox, inlineMarkClass, activeHost, errorHost, finalNote, trees, errorLineNote } = props
   const nodeIndex = nodeIndexByFile.get(path)
   const source = visualSources[path]
   if (!nodeIndex || source === undefined) return null
@@ -1229,7 +1264,7 @@ function Frame(props: FrameProps) {
   }
 
   // Children of a box (or of an inline call inside one) are inside a box.
-  const childFrameProps = { errorHint, openFrames, nodeIndexByFile, visualSources, trace, uptoStep, currentStep, nextStep, monaco, valueKindLabels, hiddenRanges, declareTarget, pendingCallLocals, errorStep, collapsedCalls, collapsedCallsLabel, substitutionMode, boxHint, activeHost, errorHost, trees, insideBox: insideBox || scope.kind === 'call' }
+  const childFrameProps = { errorHint, openFrames, nodeIndexByFile, visualSources, trace, uptoStep, currentStep, nextStep, monaco, valueKindLabels, hiddenRanges, declareTarget, pendingCallLocals, errorStep, collapsedCalls, collapsedCallsLabel, substitutionMode, boxHint, activeHost, errorHost, trees, errorLineNote, insideBox: insideBox || scope.kind === 'call' }
   const markedRanges = errorRanges.length > 0 ? errorRanges : nextStepRanges
   const inlineMarkFor = (frame: OpenFrame) => {
     const range = childRanges.find((child) => child.frame?.frameId === frame.frameId)
@@ -1270,7 +1305,7 @@ function Frame(props: FrameProps) {
     </span>
   )
   const renderSegments = (segments: LineSegment[]): ReactNode[] => segments.map((segment, segmentIndex) => segment.kind === 'child' && segment.frame === null ? (
-    expressionTree && <ExpressionTreeBox key={segmentIndex} build={expressionTree} renderBoxFrame={(frame) => renderChild(frame, frame.frameId)} />
+    expressionTree && <ExpressionTreeBox key={segmentIndex} treeId={`${frameId}:${episode!.id}`} build={expressionTree} renderBoxFrame={(frame) => renderChild(frame, frame.frameId)} />
   ) : segment.kind === 'child' ? renderChild(segment.frame!, segmentIndex) : segment.kind === 'group' ? (
 
     <span key={segmentIndex} className={segment.className}>
@@ -1340,7 +1375,7 @@ function Frame(props: FrameProps) {
               <Fragment key={index}>
                 <div className={`frame-line-row${lineStateClass}`}>
                   <span className="frame-gutter-num">{absoluteLine}</span>
-                  <div className={`frame-line${lineStateClass}`}>{content}</div>
+                  <div className={`frame-line${lineStateClass}`}>{content}{isErrorLine && errorLineNote && <span className="visual-error-line-note">{errorLineNote}</span>}</div>
                 </div>
                 {errorMessage && <div className="frame-line-row"><span className="frame-gutter-num" />{errorMessage}</div>}
                 {errorMessage && errorHint && <div className="frame-line-row"><span className="frame-gutter-num" /><div className="visual-error-hint">{errorHint}</div></div>}
@@ -1350,7 +1385,7 @@ function Frame(props: FrameProps) {
           }
           return (
             <Fragment key={index}>
-              <div className={`frame-line${lineStateClass}`}>{content}</div>
+              <div className={`frame-line${lineStateClass}`}>{content}{isErrorLine && errorLineNote && <span className="visual-error-line-note">{errorLineNote}</span>}</div>
               {errorMessage}
               {errorMessage && errorHint && <div className="visual-error-hint">{errorHint}</div>}
             </Fragment>
@@ -1380,7 +1415,9 @@ type BuiltExpressionTree = { tree: TreeNode; layout: TreeLayout; text: string; b
 // as the visualizer shows from where it starts, so a wide tree scrolls in
 // itself (TreeView: root centred, hints at the hidden edges) instead of
 // widening the canvas.
-function ExpressionTreeBox({ build, renderBoxFrame }: { build: (boxSize: BoxSizes) => BuiltExpressionTree | null; renderBoxFrame: (frame: OpenFrame) => ReactNode }) {
+// `treeId`: the frame and the episode, so the scroll effect sees a tree that
+// just opened (P74).
+function ExpressionTreeBox({ treeId, build, renderBoxFrame }: { treeId: string; build: (boxSize: BoxSizes) => BuiltExpressionTree | null; renderBoxFrame: (frame: OpenFrame) => ReactNode }) {
   const viewRef = useRef<HTMLSpanElement>(null)
   const [maxWidth, setMaxWidth] = useState<number | null>(null)
   const [sizes, setSizes] = useState<Map<string, { width: number; rows: number }>>(() => new Map())
@@ -1432,7 +1469,7 @@ function ExpressionTreeBox({ build, renderBoxFrame }: { build: (boxSize: BoxSize
   if (!built) return null
   const boxFrames = new Map(built.boxes.map((frame) => [`box:${frame.frameId}`, frame]))
   return (
-    <span className="frame-tree">
+    <span className="frame-tree" data-tree-id={treeId}>
       <span className="frame-tree-view" ref={viewRef} style={maxWidth ? { maxWidth } : undefined}>
         <TreeView tree={built.tree} layout={built.layout} label={built.text} animate renderBox={(key) => { const frame = boxFrames.get(key); return frame ? renderBoxFrame(frame) : null }} />
       </span>
@@ -1518,6 +1555,14 @@ function OptionsMenu({ label, children }: { label: string; children: ReactNode }
   const buttonRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const items = () => [...(menuRef.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)') ?? [])]
+
+  // A long menu (one entry per function, P75) scrolls within the window
+  // instead of running past its bottom, which an embed's iframe cuts off.
+  useLayoutEffect(() => {
+    const menu = menuRef.current
+    if (!isOpen || !menu) return
+    menu.style.maxHeight = `${Math.max(120, window.innerHeight - menu.getBoundingClientRect().top - 8)}px`
+  }, [isOpen])
 
   useEffect(() => {
     if (!isOpen) return
@@ -1676,6 +1721,18 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
   // locals, no current line highlighted - shown right after a trace loads
   // and reachable again via restart/stepping back from the first step.
   const [visualStepIndex, setVisualStepIndex] = useState(-1)
+  // Which of the traced program's functions are stepped through (true) or
+  // evaluated in one step (false), as chosen in the menu; the others as the
+  // source marks them (P75). Kept until the page is reloaded.
+  const [stepChoices, setStepChoices] = useState<Record<string, boolean>>({})
+  const stepChoicesRef = useRef<Record<string, boolean>>({})
+  // The last trace request, sent again with new choices.
+  const lastVisualRequestRef = useRef<Record<string, unknown> | null>(null)
+  // While it is traced again: where the step shown was (null: before the
+  // start); undefined for a new visualization.
+  const retracePositionRef = useRef<StepPosition | null | undefined>(undefined)
+  // The trace step to show once the new trace's steps are known.
+  const [pendingTraceStep, setPendingTraceStep] = useState<number | null>(null)
   // Whether step transitions (highlight/background fades, new frames and
   // local rows easing in, value-change flashes) are animated or applied
   // instantly - persisted like the locale choice, defaulting to on.
@@ -1829,6 +1886,7 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
         setIsTesting(false)
       }
       if (event.data.type === 'repl-result') {
+        retracePositionRef.current = undefined
         const { id = -1, output = '', value, tree, untraced, error, errorHint, hint, unparsed, graphics } = event.data
         const result = { output, value, tree, untraced, error: error ?? undefined, errorHint, hint, unparsed }
         // A visualized doctest example that doesn't parse comes back here
@@ -1842,17 +1900,25 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
         setIsVisualizerLoading(false)
       }
       if (event.data.type === 'repl-replay-note') {
+        retracePositionRef.current = undefined
         const { id = -1, note } = event.data
         setConsoleEntries((entries) => entries.map((entry) => entry.kind === 'repl' && entry.id === id ? { ...entry, note } : entry))
         setIsVisualizerLoading(false)
       }
       if (event.data.type === 'trace-result') {
+        const position = retracePositionRef.current
+        retracePositionRef.current = undefined
         setIsVisualizerLoading(false)
         setVisualRootPath(event.data.rootPath ?? null)
         if (event.data.sources) setVisualSources(event.data.sources)
-        setVisualTrace(event.data as TraceResult)
-        setVisualStepIndex(-1)
-        setGraphicsDismissed(false)
+        const result = event.data as TraceResult
+        setVisualTrace(result)
+        // Traced again with other choices: as close as possible to the
+        // step shown before (P75).
+        const target = position ? stepAtPosition(result.trace, position) : null
+        setPendingTraceStep(target)
+        if (target === null) setVisualStepIndex(-1)
+        if (position === undefined) setGraphicsDismissed(false)
       }
     }
     if (typeof SharedArrayBuffer !== 'undefined') {
@@ -1924,10 +1990,29 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
     setIsVisualizerLoading(true)
     const sources = Object.fromEntries(Object.entries(project.files).map(([path, file]) => [path, file.code]))
     setVisualSources(sources)
-    workerRef.current.postMessage({
+    postVisualRequest({
       type: 'run-visual',
       project: { mainFile: project.mainFile, files: sources },
     })
+  }
+  // A trace request, with the menu's choices of what is evaluated in one
+  // step; kept to trace again when they change (changeStepChoice).
+  const postVisualRequest = (request: Record<string, unknown>) => {
+    lastVisualRequestRef.current = request
+    retracePositionRef.current = undefined
+    workerRef.current?.postMessage({ ...request, stepChoices: stepChoicesRef.current })
+  }
+  const changeStepChoice = (name: string, stepped: boolean) => {
+    // One change at a time: the next waits for this one's trace.
+    if (isVisualizerLoading) return
+    const choices = { ...stepChoicesRef.current, [name]: stepped }
+    stepChoicesRef.current = choices
+    setStepChoices(choices)
+    const request = lastVisualRequestRef.current
+    if (!request || !workerRef.current || !visualTrace) return
+    retracePositionRef.current = currentTraceStep ? stepPosition(visualTrace.trace, currentTraceStep.step) : null
+    setIsVisualizerLoading(true)
+    workerRef.current.postMessage({ ...request, stepChoices: choices })
   }
   // Tests start as Run does: an empty console and a fresh session from the
   // current files - so the REPL afterwards has exactly the definitions just
@@ -1954,7 +2039,7 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
     const { source } = failure
     setExampleExpectation(failure.got !== undefined && failure.want !== undefined ? { got: failure.got, want: failure.want } : null)
     setIsVisualizerLoading(true)
-    workerRef.current.postMessage({ type: 'run-visual-repl', id: ++replIdRef.current, source, namespace: 'test' })
+    postVisualRequest({ type: 'run-visual-repl', id: ++replIdRef.current, source, namespace: 'test' })
   }
   // Stops whatever Python is running by ending its worker and starting a new
   // one - the only way to end e.g. "while True:" without input()'s shared
@@ -2027,7 +2112,7 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
     setConsoleEntries((entries) => entries.map((entry) => entry.kind === 'repl' && entry.id === id && entry.note ? { ...entry, note: undefined } : entry))
     setExampleExpectation(null)
     setIsVisualizerLoading(true)
-    workerRef.current.postMessage({ type: 'visualize-repl-entry', id })
+    postVisualRequest({ type: 'visualize-repl-entry', id })
   }
   const handleReplKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     // The program's input line: Ctrl+D ends the input (EOFError), as in a terminal.
@@ -2177,7 +2262,14 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
   }, [visualTrace])
   // Lower bound of -1 is the "before execution" state; upper bound is the
   // last recorded step (or -1 itself if no steps were recorded at all).
-  const clampedStepIndex = Math.min(Math.max(visualStepIndex, -1), Math.max(0, visualTraceSteps.length - 1))
+  // Right after tracing again (P75), the step to keep, until it is committed.
+  const shownStepIndex = pendingTraceStep !== null ? indexShowingStep(visualTraceSteps, pendingTraceStep) : visualStepIndex
+  useEffect(() => {
+    if (pendingTraceStep === null) return
+    setVisualStepIndex(indexShowingStep(visualTraceSteps, pendingTraceStep))
+    setPendingTraceStep(null)
+  }, [pendingTraceStep, visualTraceSteps])
+  const clampedStepIndex = Math.min(Math.max(shownStepIndex, -1), Math.max(0, visualTraceSteps.length - 1))
   const currentTraceStep = visualTraceSteps[clampedStepIndex] ?? null
   // The overlay of the lists in call boxes that read as a tree (P56), over
   // the visualizer's code like the footer's box; a new step closes it.
@@ -2185,6 +2277,79 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
   const treePeekAccess: TreePeekAccess = { handlers: treePeek.handlers, openKey: treePeek.peek?.key ?? null, id: 'glp-tree-peek', hintId: 'glp-tree-peek-hint' }
   const closeTreePeek = treePeek.close
   useEffect(() => { closeTreePeek() }, [currentTraceStep, visualTrace, effectiveMode, treeMode]) // eslint-disable-line react-hooks/exhaustive-deps
+  // The calls evaluated in one step that failed or printed (P76) open what
+  // happened inside - the frames down to the error, what they printed - like
+  // the footer's entries open a definition (same hook). On every step that
+  // shows such a call's value, not only on its own (P77): the last value of
+  // each node in each frame up to the step, where the canvas still shows it,
+  // and the error at the error step. The call's text is marked as a trigger
+  // after each render (oneStepTriggers, data-one-step = its step), the
+  // events reach it through the canvas.
+  const oneStepCalls = useMemo(() => {
+    if (!visualTrace || !currentTraceStep) return []
+    const latest = new Map<string, TraceStep>()
+    for (const step of visualTrace.trace) {
+      if (step.step > currentTraceStep.step) break
+      if (step.kind === 'eval') latest.set(`${step.frameId}:${step.nodeId}`, step)
+    }
+    const calls = [...latest.values()].filter(oneStepHasInside)
+    if (currentTraceStep.kind === 'error' && oneStepHasInside(currentTraceStep)) calls.push(currentTraceStep)
+    return calls
+  }, [visualTrace, currentTraceStep])
+  const oneStepPeek = useVisualizerPeek<null>(visualizerFrameRef, (target) => (target instanceof Element ? target : target.parentElement)?.closest('[data-one-step]') != null)
+  const closeOneStepPeek = oneStepPeek.close
+  useEffect(() => { closeOneStepPeek() }, [currentTraceStep, visualTrace, effectiveMode, treeMode]) // eslint-disable-line react-hooks/exhaustive-deps
+  const oneStepOpenKey = oneStepPeek.peek?.key ?? null
+  const oneStepShown = oneStepOpenKey === null ? null : oneStepCalls.find((step) => String(step.step) === oneStepOpenKey) ?? null
+  useLayoutEffect(() => {
+    const canvas = visualizerCanvasRef.current
+    if (!canvas) return
+    // Only what stops being a trigger loses its marks: taking a focused
+    // trigger's tabindex away would blur it, and a tap would focus it again.
+    const triggers = new Map<HTMLElement, string>()
+    for (const step of oneStepCalls) for (const element of oneStepTriggers(canvas, step, treeMode)) triggers.set(element, String(step.step))
+    for (const element of canvas.querySelectorAll<HTMLElement>('[data-one-step]')) {
+      if (triggers.has(element)) continue
+      element.removeAttribute('data-one-step')
+      element.removeAttribute('aria-describedby')
+      if (element.hasAttribute('data-one-step-focus')) { element.removeAttribute('data-one-step-focus'); element.removeAttribute('tabindex') }
+    }
+    for (const [element, key] of triggers) {
+      element.setAttribute('data-one-step', key)
+      if (!element.hasAttribute('tabindex')) { element.setAttribute('tabindex', '0'); element.setAttribute('data-one-step-focus', '') }
+      if (oneStepShown && key === oneStepOpenKey) element.setAttribute('aria-describedby', 'glp-one-step-peek')
+      else element.removeAttribute('aria-describedby')
+    }
+  })
+  // The error in sight as it opens, even with several boxes one inside the
+  // other: the box scrolls (itself only) to the innermost one, keeping as
+  // much of the boxes around it as fits.
+  useLayoutEffect(() => {
+    const peekBox = oneStepShown ? document.getElementById('glp-one-step-peek') : null
+    // With «Wirkung» below (P78) only the boxes' part scrolls.
+    const box = peekBox?.classList.contains('visualizer-one-step-peek--split') ? peekBox.querySelector<HTMLElement>('.visualizer-one-step-frames') : peekBox
+    const innermost = box?.querySelector('.frame-box--current')
+    if (!box || !innermost) return
+    const outer = box.getBoundingClientRect()
+    const inner = innermost.getBoundingClientRect()
+    // Its variables too where the whole box fits, else down to the error.
+    const message = inner.height + 16 <= box.clientHeight ? inner : innermost.querySelector('.visual-error-message')?.getBoundingClientRect() ?? inner
+    const margin = 8
+    const left = inner.left - outer.left + box.scrollLeft
+    const right = inner.right - outer.left + box.scrollLeft
+    box.scrollLeft = right - left + 2 * margin <= box.clientWidth ? Math.max(0, right + margin - box.clientWidth) : Math.max(0, left - margin)
+    box.scrollTop = Math.max(0, message.bottom - outer.top + box.scrollTop + margin - box.clientHeight)
+  }, [oneStepShown])
+  const oneStepTriggerOf = (target: EventTarget | null) => target instanceof Element ? target.closest<HTMLElement>('[data-one-step]') : null
+  const oneStepHandlersOf = (element: HTMLElement) => oneStepPeek.handlers(element.getAttribute('data-one-step') ?? '', null)
+  const leavesTrigger = (element: HTMLElement | null, other: EventTarget | null): element is HTMLElement => element !== null && !(other instanceof Node && element.contains(other))
+  const oneStepCanvasEvents = oneStepCalls.length > 0 ? {
+    onPointerOver: (event: ReactPointerEvent) => { const element = oneStepTriggerOf(event.target); if (leavesTrigger(element, event.relatedTarget)) oneStepHandlersOf(element).onPointerEnter(event) },
+    onPointerOut: (event: ReactPointerEvent) => { const element = oneStepTriggerOf(event.target); if (leavesTrigger(element, event.relatedTarget)) oneStepHandlersOf(element).onPointerLeave(event) },
+    onPointerDown: (event: ReactPointerEvent) => { const element = oneStepTriggerOf(event.target); if (element) oneStepHandlersOf(element).onPointerDown(event) },
+    onFocus: (event: { target: EventTarget; timeStamp: number }) => { const element = oneStepTriggerOf(event.target); if (element && element === event.target) oneStepHandlersOf(element).onFocus({ currentTarget: element, timeStamp: event.timeStamp }) },
+    onBlur: (event: { target: EventTarget; relatedTarget: EventTarget | null }) => { const element = oneStepTriggerOf(event.target); if (element && element === event.target && !(event.relatedTarget instanceof Node && element.contains(event.relatedTarget))) oneStepHandlersOf(element).onBlur(event) },
+  } : {}
   // A traced REPL input starts with the session's globals in the footer (P61).
   const globalsTrace = useMemo(() => withSessionGlobals(visualTrace), [visualTrace])
   const fullValueAccess = useMemo<FullValueAccess>(() => ({
@@ -2477,12 +2642,42 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
   // a marked run of code is drawn without its syntax colours, which gave
   // the next step away). What the step shows - a call box one step early,
   // a variable about to be assigned - comes from the view, not from this.
+  // «Rekursion zu tief» at a RecursionError's failing line (P78, P79).
+  const recursionNoteFor = (step: TraceStep | null) => step && /^RecursionError\b/.test(step.label) ? t.visualizerRecursionTooDeep ?? 'Recursion too deep' : null
   const rootFrame = (view: StepView, unmarked = false) => {
     const collapsedLabel = view.collapsedCalls
       ? t.visualizerCollapsedCalls?.(view.collapsedCalls.hiddenCount, view.collapsedCalls.callText)
         ?? `\u2026 ${view.collapsedCalls.hiddenCount} more calls${view.collapsedCalls.callText ? ` of ${view.collapsedCalls.callText}` : ''} \u2026`
       : ''
-    return <Frame frameId={0} path={visualRootPath ?? project.mainFile} scope={{ kind: 'module' }} openFrames={view.framesForRender} nodeIndexByFile={astIndexByFile} visualSources={visualSources} trace={visualTrace?.trace ?? []} uptoStep={view.currentStep?.step ?? -1} currentStep={view.currentStep} nextStep={unmarked ? null : view.nextStep} monaco={monaco} valueKindLabels={valueKindLabels} hiddenRanges={visualTrace?.hidden ?? {}} declareTarget={view.declareTarget} pendingCallLocals={view.pendingCallLocals} errorStep={view.isAtErrorStep ? errorTraceStep : null} collapsedCalls={view.collapsedCalls} collapsedCallsLabel={collapsedLabel} substitutionMode={substitutionMode} boxHint={boxHintFor} trees={treeMode ? { active: view.activeTrees, framesAt: treeFramesAt } : null} insideBox={false} activeHost={view.activeHost} errorHost={view.errorHost} finalNote={finalNoteAt(view)} errorHint={view.isAtErrorStep && visualTrace?.errorHint && t.errorHint?.(visualTrace.errorHint, 'other') ? <ErrorHintNote hint={visualTrace.errorHint} t={t} /> : null} />
+    return <Frame frameId={0} path={visualRootPath ?? project.mainFile} scope={{ kind: 'module' }} openFrames={view.framesForRender} nodeIndexByFile={astIndexByFile} visualSources={visualSources} trace={visualTrace?.trace ?? []} uptoStep={view.currentStep?.step ?? -1} currentStep={view.currentStep} nextStep={unmarked ? null : view.nextStep} monaco={monaco} valueKindLabels={valueKindLabels} hiddenRanges={visualTrace?.hidden ?? {}} declareTarget={view.declareTarget} pendingCallLocals={view.pendingCallLocals} errorStep={view.isAtErrorStep ? errorTraceStep : null} collapsedCalls={view.collapsedCalls} collapsedCallsLabel={collapsedLabel} substitutionMode={substitutionMode} boxHint={boxHintFor} trees={treeMode ? { active: view.activeTrees, framesAt: treeFramesAt } : null} insideBox={false} activeHost={view.activeHost} errorHost={view.errorHost} errorLineNote={view.isAtErrorStep ? recursionNoteFor(errorTraceStep) : null} finalNote={finalNoteAt(view)} errorHint={view.isAtErrorStep && visualTrace?.errorHint && t.errorHint?.(visualTrace.errorHint, 'other') ? <ErrorHintNote hint={visualTrace.errorHint} t={t} /> : null} />
+  }
+  // What a call evaluated in one step did inside (P76): the boxes of its
+  // calls at the moment of the error, one inside the other, as «Kasten»
+  // draws them (oneStepFrameTrace), and what it printed.
+  // Boxes and «Wirkung» both (P78): the boxes scroll, «Wirkung» stays.
+  const oneStepIsSplit = (step: TraceStep) => (step.oneStep?.frames?.length ?? 0) > 0 && (step.oneStep?.output?.[1] ?? 0) > (step.oneStep?.output?.[0] ?? 0)
+  const oneStepPeekContent = (step: TraceStep): ReactNode => {
+    const frameTrace = oneStepFrameTrace(step)
+    const errorAt = frameTrace?.[frameTrace.length - 1] ?? null
+    const [start, end] = step.oneStep?.output ?? [0, 0]
+    const printed = (visualTrace?.output ?? '').slice(start, end).replace(/\n$/, '')
+    // A deep stack as «Kasten» shows deep recursion (P77): the outer boxes,
+    // «… n weitere Aufrufe …», the innermost box.
+    const openFrames = frameTrace && errorAt ? computeOpenFramesUpTo(frameTrace, errorAt.step) : null
+    const collapsed = openFrames ? collapseDeepCallChain(openFrames, 1) : null
+    // Why the innermost call failed, where a RecursionError's underline
+    // alone doesn't say it (P78).
+    const recursionNote = errorAt ? recursionNoteFor(errorAt) : null
+    const collapsedLabel = collapsed ? t.visualizerCollapsedCalls?.(collapsed.hiddenCount, collapsed.callText) ?? `\u2026 ${collapsed.hiddenCount} more calls${collapsed.callText ? ` of ${collapsed.callText}` : ''} \u2026` : ''
+    return <>
+      {frameTrace && errorAt && openFrames && <div className="visualizer-one-step-frames"><Frame frameId={ONE_STEP_FIRST_FRAME_ID} path={frameTrace[0].funcDefPath ?? ''} scope={{ kind: 'call', funcDefNodeId: frameTrace[0].funcDefNodeId ?? -1 }} openFrames={openFrames} nodeIndexByFile={astIndexByFile} visualSources={visualSources} trace={frameTrace} uptoStep={errorAt.step} currentStep={errorAt} nextStep={null} monaco={monaco} valueKindLabels={valueKindLabels} hiddenRanges={visualTrace?.hidden ?? {}} declareTarget={null} pendingCallLocals={null} errorStep={errorAt} collapsedCalls={collapsed} collapsedCallsLabel={collapsedLabel} substitutionMode={false} boxHint={boxHintFor} trees={null} insideBox activeHost={null} errorHost={null} errorLineNote={recursionNote} /></div>}
+      {/* What the call did (P77): the course's «Wirkung», printing first. */}
+      {end > start && <div className="visualizer-one-step-effect">
+        <div className="visualizer-one-step-heading">{t.visualizerEffect ?? 'Effect'}</div>
+        <div className="visualizer-one-step-label">{t.visualizerPrinted ?? 'Printed:'}</div>
+        <pre className="visualizer-globals-value-text visualizer-one-step-output">{printed}</pre>
+      </div>}
+    </>
   }
   // Stay at the same point of the program when the mode or the trees
   // option changes: the last step of the new list that isn't past the
@@ -2850,6 +3045,9 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
   // variable row down, so of the boxes around it the outermost that fits is
   // shown whole instead, the new one inside it. A box taller than the view
   // is left to the rules above. It is the same single scroll per step.
+  // A tree that opens (with «Ausdrücke als Bäume auswerten») counts as a box
+  // that opens: it too grows the boxes around it (P74), so of the tree and
+  // the boxes around it the outermost that fits is shown whole.
   //
   // Both directions scroll only this view, never the page around it
   // (scrollIntoView would also scroll e.g. a LiaScript course page, even
@@ -2862,10 +3060,13 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
     if (!container || !canvas || !committedRoot) return
     const margin = 12
 
-    const boxIds = [...committedRoot.querySelectorAll<HTMLElement>('.frame-box:not(.frame-box--root)')].map((box) => box.dataset.frameId ?? '')
+    // Boxes and trees, in document order (outer before inner).
+    const opener = '.frame-box:not(.frame-box--root), .frame-tree'
+    const openerId = (element: HTMLElement) => element.classList.contains('frame-tree') ? `tree:${element.dataset.treeId ?? ''}` : `box:${element.dataset.frameId ?? ''}`
+    const boxIds = [...committedRoot.querySelectorAll<HTMLElement>(opener)].map(openerId)
     const shown = shownBoxesRef.current
     shownBoxesRef.current = { steps: visualTraceSteps, ids: new Set(boxIds) }
-    // Open boxes form one chain: of several new ones (a jump), the innermost.
+    // Open boxes and trees form one chain: of several new ones (a jump), the innermost.
     const openedId = !compact && shown?.steps === visualTraceSteps ? boxIds.filter((id) => !shown.ids.has(id)).at(-1) : undefined
 
     const scrollToStep = () => {
@@ -2885,8 +3086,8 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
         else if (bottom + margin > nextTop + visibleHeight) nextTop = Math.min(top - margin, bottom + margin - visibleHeight)
       }
 
-      const opened = openedId === undefined ? null : root.querySelector<HTMLElement>(`.frame-box[data-frame-id="${openedId}"]`)
-      // The new box and the boxes it opened in, outermost first.
+      const opened = openedId === undefined ? null : [...root.querySelectorAll<HTMLElement>(opener)].find((element) => openerId(element) === openedId) ?? null
+      // The new box or tree and the boxes it opened in, outermost first.
       const around: HTMLElement[] = []
       for (let box: HTMLElement | null = opened; box && box !== root; box = box.parentElement?.closest<HTMLElement>('.frame-box') ?? null) around.unshift(box)
       const shownBox = around.find((box) => box.offsetHeight + 2 * margin <= container.clientHeight)
@@ -2919,11 +3120,24 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
       else if (target.right + margin > nextLeft + container.clientWidth) nextLeft = target.right + margin - container.clientWidth
       container.scrollTo({ left: Math.max(0, nextLeft), top: Math.max(0, nextTop), behavior: animationsEnabledRef.current && !reducedMotionRef.current ? 'smooth' : 'auto' })
     }
-    // A new box's size may settle a render later (the tree mode measures its
-    // boxes as drawn, ExpressionTreeBox), so its step scrolls once in the
-    // next frame instead; every other step right away, as before.
+    // A new box's size may settle a render later (the trees measure the
+    // boxes in them as drawn, ExpressionTreeBox, and a tree around the boxes
+    // grows only then: until it has, the view can't scroll that far), so its
+    // step scrolls once the view's content stopped growing, at most some
+    // frames later; every other step right away, as before.
     if (openedId === undefined) { scrollToStep(); return }
-    const frame = requestAnimationFrame(scrollToStep)
+    let height = -1
+    let frames = 0
+    const settle = () => {
+      if (container.scrollHeight !== height && frames < 12) {
+        height = container.scrollHeight
+        frames += 1
+        frame = requestAnimationFrame(settle)
+        return
+      }
+      scrollToStep()
+    }
+    let frame = requestAnimationFrame(settle)
     return () => cancelAnimationFrame(frame)
   }, [isVisualizing, currentTraceStep]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -3124,10 +3338,10 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
   const testsFromActions = () => { if (isVisualizing) exitVisualizer(); runTests() }
   const actionsNode = workspaceCapabilities.actions ? <div className="editor-actions">{(workspaceCapabilities.run || showStopButton) && <button className="run-button" onClick={showStopButton ? stopPython : isRunning ? undefined : runFromActions} aria-disabled={isRunning && !showStopButton}><span className="run-button-labels"><span aria-hidden={showStopButton}><Play size={15} fill="currentColor" /> {t.runProject}</span><span aria-hidden={!showStopButton}><Square size={13} fill="currentColor" /> {t.stop ?? 'Stop'}</span></span></button>}{workspaceCapabilities.tests && <button className="secondary-button" onClick={testsFromActions} disabled={isTesting || inputRequest !== null}><FlaskConical size={15} /> {t.runTests ?? 'Tests'}</button>}{workspaceCapabilities.visualization && <button className="secondary-button" onClick={runVisualize} disabled={isRunning || isVisualizerLoading || inputRequest !== null}><Workflow size={15} /> {t.visualize}</button>}{workspaceCapabilities.resetOutput && <button className="secondary-button" onClick={resetPython}><RotateCcw size={15} /> {t.resetOutput}</button>}</div> : null
   const breadcrumbsNode = <div className="breadcrumbs"><span>{project.name}</span><span>/</span><strong>{selectedFile.path}</strong></div>
-  const visualizerBarNode = <div className="visualizer-bar">{visualizerBarStart}{visualTraceSteps.length > 0 ? <><div className="visualizer-controls"><button type="button" className="icon-button small" aria-label={t.visualizerFirstStep ?? t.visualizerRestart} title={t.visualizerFirstStep ?? t.visualizerRestart} onClick={visualFirstStep} disabled={clampedStepIndex === -1}><SkipBack size={15} /></button><button type="button" className="icon-button small" aria-label={t.visualizerPrevStep} title={t.visualizerPrevStep} onClick={visualStepBack} disabled={clampedStepIndex === -1}><ChevronLeft size={15} /></button><button type="button" className="icon-button small" aria-label={t.visualizerNextStep} title={t.visualizerNextStep} onClick={visualStepForward} disabled={clampedStepIndex >= visualTraceSteps.length - 1}><ChevronRight size={15} /></button><button type="button" className="icon-button small" aria-label={t.visualizerLastStep ?? 'Last step'} title={t.visualizerLastStep ?? 'Last step'} onClick={visualLastStep} disabled={clampedStepIndex >= visualTraceSteps.length - 1}><SkipForward size={15} /></button></div><div className="visualizer-scrubber-track"><input className="visualizer-scrubber" type="range" min={-1} max={Math.max(0, visualTraceSteps.length - 1)} value={clampedStepIndex} onChange={(event) => { setVisualStepIndex(Number(event.target.value)) }} />{errorTraceStep && <span className="visualizer-scrubber-error" title={errorTraceStep.label} style={{ '--marker-position': (visualTraceSteps.indexOf(errorTraceStep) + 1) / Math.max(1, visualTraceSteps.length) } as CSSProperties} />}</div><span className="visualizer-step-count">{clampedStepIndex === -1 ? t.visualizerBeforeStart : t.visualizerStepOf(clampedStepIndex + 1, visualTraceSteps.length)}</span>{visualTrace?.truncated && <span className="visualizer-truncated-hint"><AlertTriangle size={13} />{t.visualizerTruncated}</span>}</> : <span className="visualizer-step-count">{t.visualizerNoSteps}</span>}<div className="visualizer-mode" role="group" aria-label={t.visualizerModeLabel ?? 'Display'}><button type="button" aria-pressed={effectiveMode === 'box'} onClick={() => changeVisualizerMode('box')}>{t.visualizerModeBox ?? 'Box'}</button><button type="button" aria-pressed={effectiveMode === 'substitution'} onClick={() => changeVisualizerMode('substitution')}>{t.visualizerModeSubstitution ?? 'Substitution'}</button></div><OptionsMenu label={t.visualizerOptions ?? 'Options'}><button type="button" role="menuitemcheckbox" aria-checked={animationsEnabled} className="visualizer-options-item" onClick={() => setAnimationsEnabled((enabled) => !enabled)}><span className="visualizer-options-check" aria-hidden="true" />{t.visualizerAnimate}</button>{workspaceCapabilities.listTree && <button type="button" role="menuitemcheckbox" aria-checked={showListTrees} className="visualizer-options-item" onClick={() => setShowListTrees((shown) => !shown)}><span className="visualizer-options-check" aria-hidden="true" />{t.visualizerListTrees ?? 'Show lists as trees'}</button>}{workspaceCapabilities.tree && <button type="button" role="menuitemcheckbox" aria-checked={treeMode} className="visualizer-options-item" onClick={() => changeTrees(!treeMode)}><span className="visualizer-options-check" aria-hidden="true" />{t.visualizerTrees ?? 'Evaluate expressions as trees'}</button>}{workspaceCapabilities.export && <><button type="button" role="menuitemcheckbox" aria-checked={chainComments} className="visualizer-options-item" onClick={() => changeChainComments(!chainComments)}><span className="visualizer-options-check" aria-hidden="true" />{t.copyChainComments ?? 'Comments'}</button><button type="button" role="menuitem" className="visualizer-options-item visualizer-chain-copy" onClick={copyEvaluationChain} disabled={!canCopyChain}><Copy size={14} aria-hidden="true" />{chainFeedback === 'copied' ? (t.copyChainDone ?? 'Copied') : chainFeedback === 'failed' ? (t.copyChainFailed ?? 'Could not copy') : (t.copyChain ?? 'Copy \u2192 chain')}</button></>}{workspaceCapabilities.stepImages && visualTraceSteps.length > 0 && <button type="button" role="menuitem" className="visualizer-options-item" data-closes-menu onClick={openStepImages}><Images size={14} aria-hidden="true" />{t.stepImages ?? 'Steps as images \u2026'}</button>}</OptionsMenu>{workspaceCapabilities.exitVisualizer && <button type="button" className="icon-button small visualizer-exit" aria-label={t.exitVisualizer} title={t.exitVisualizer} onClick={exitVisualizer}><X size={16} /></button>}</div>
+  const visualizerBarNode = <div className="visualizer-bar">{visualizerBarStart}{visualTraceSteps.length > 0 ? <><div className="visualizer-controls"><button type="button" className="icon-button small" aria-label={t.visualizerFirstStep ?? t.visualizerRestart} title={t.visualizerFirstStep ?? t.visualizerRestart} onClick={visualFirstStep} disabled={clampedStepIndex === -1}><SkipBack size={15} /></button><button type="button" className="icon-button small" aria-label={t.visualizerPrevStep} title={t.visualizerPrevStep} onClick={visualStepBack} disabled={clampedStepIndex === -1}><ChevronLeft size={15} /></button><button type="button" className="icon-button small" aria-label={t.visualizerNextStep} title={t.visualizerNextStep} onClick={visualStepForward} disabled={clampedStepIndex >= visualTraceSteps.length - 1}><ChevronRight size={15} /></button><button type="button" className="icon-button small" aria-label={t.visualizerLastStep ?? 'Last step'} title={t.visualizerLastStep ?? 'Last step'} onClick={visualLastStep} disabled={clampedStepIndex >= visualTraceSteps.length - 1}><SkipForward size={15} /></button></div><div className="visualizer-scrubber-track"><input className="visualizer-scrubber" type="range" min={-1} max={Math.max(0, visualTraceSteps.length - 1)} value={clampedStepIndex} onChange={(event) => { setVisualStepIndex(Number(event.target.value)) }} />{errorTraceStep && <span className="visualizer-scrubber-error" title={errorTraceStep.label} style={{ '--marker-position': (visualTraceSteps.indexOf(errorTraceStep) + 1) / Math.max(1, visualTraceSteps.length) } as CSSProperties} />}</div><span className="visualizer-step-count">{clampedStepIndex === -1 ? t.visualizerBeforeStart : t.visualizerStepOf(clampedStepIndex + 1, visualTraceSteps.length)}</span>{visualTrace?.truncated && <span className="visualizer-truncated-hint"><AlertTriangle size={13} />{t.visualizerTruncated}</span>}</> : <span className="visualizer-step-count">{t.visualizerNoSteps}</span>}<div className="visualizer-mode" role="group" aria-label={t.visualizerModeLabel ?? 'Display'}><button type="button" aria-pressed={effectiveMode === 'box'} onClick={() => changeVisualizerMode('box')}>{t.visualizerModeBox ?? 'Box'}</button><button type="button" aria-pressed={effectiveMode === 'substitution'} onClick={() => changeVisualizerMode('substitution')}>{t.visualizerModeSubstitution ?? 'Substitution'}</button></div><OptionsMenu label={t.visualizerOptions ?? 'Options'}><button type="button" role="menuitemcheckbox" aria-checked={animationsEnabled} className="visualizer-options-item" onClick={() => setAnimationsEnabled((enabled) => !enabled)}><span className="visualizer-options-check" aria-hidden="true" />{t.visualizerAnimate}</button>{workspaceCapabilities.listTree && <button type="button" role="menuitemcheckbox" aria-checked={showListTrees} className="visualizer-options-item" onClick={() => setShowListTrees((shown) => !shown)}><span className="visualizer-options-check" aria-hidden="true" />{t.visualizerListTrees ?? 'Show lists as trees'}</button>}{workspaceCapabilities.tree && <button type="button" role="menuitemcheckbox" aria-checked={treeMode} className="visualizer-options-item" onClick={() => changeTrees(!treeMode)}><span className="visualizer-options-check" aria-hidden="true" />{t.visualizerTrees ?? 'Evaluate expressions as trees'}</button>}{(visualTrace?.stepFunctions?.length ?? 0) > 0 && <div role="group" aria-labelledby="glp-step-functions" className="visualizer-options-group"><div id="glp-step-functions" className="visualizer-options-heading">{t.visualizerStepByStep ?? 'Step by step'}</div>{visualTrace!.stepFunctions!.map((entry) => { const stepped = stepChoices[entry.name] ?? !entry.marked; return <button key={entry.name} type="button" role="menuitemcheckbox" aria-checked={stepped} className="visualizer-options-item" onClick={() => changeStepChoice(entry.name, !stepped)}><span className="visualizer-options-check" aria-hidden="true" /><span className="visualizer-options-name">{entry.name}</span></button> })}</div>}{workspaceCapabilities.export && <><button type="button" role="menuitemcheckbox" aria-checked={chainComments} className="visualizer-options-item" onClick={() => changeChainComments(!chainComments)}><span className="visualizer-options-check" aria-hidden="true" />{t.copyChainComments ?? 'Comments'}</button><button type="button" role="menuitem" className="visualizer-options-item visualizer-chain-copy" onClick={copyEvaluationChain} disabled={!canCopyChain}><Copy size={14} aria-hidden="true" />{chainFeedback === 'copied' ? (t.copyChainDone ?? 'Copied') : chainFeedback === 'failed' ? (t.copyChainFailed ?? 'Could not copy') : (t.copyChain ?? 'Copy \u2192 chain')}</button></>}{workspaceCapabilities.stepImages && visualTraceSteps.length > 0 && <button type="button" role="menuitem" className="visualizer-options-item" data-closes-menu onClick={openStepImages}><Images size={14} aria-hidden="true" />{t.stepImages ?? 'Steps as images \u2026'}</button>}</OptionsMenu>{workspaceCapabilities.exitVisualizer && <button type="button" className="icon-button small visualizer-exit" aria-label={t.exitVisualizer} title={t.exitVisualizer} onClick={exitVisualizer}><X size={16} /></button>}</div>
   const visualizerWarningNode = <>{isVisualizing && visualTrace?.error && !errorTraceStep && <div className="visualizer-warning"><AlertTriangle size={14} />{t.visualizerError(visualTrace.error)}</div>}</>
   const editorTabsNode = <div className="editor-tabs">{openFiles.map((path) => { const file = project.files[path]; return <button className={`editor-tab ${activeFile === path ? 'active' : ''}`} key={path} onClick={() => onOpenFile(path)}><span className={`tab-file-icon ${file.kind === 'python' ? 'python' : 'notes'}`}>{file.kind === 'python' ? <FileCode2 size={14} /> : <BookOpen size={14} />}</span><span>{file.path}</span>{file.readOnly && <span className="tab-read-only" role="img" aria-label={t.readOnlyFile ?? 'Read-only: this file can be read but not changed.'} title={t.readOnlyFile ?? 'Read-only: this file can be read but not changed.'}><Lock size={12} /></span>}{workspaceCapabilities.closeFileTabs && <span className="tab-close" role="button" aria-label={t.closeFile(file.path)} onClick={(event) => { event.stopPropagation(); onCloseFile(path) }}><X size={13} /></span>}</button> })}{isMarkdown && !isVisualizing && <div className="markdown-switch" role="group" aria-label={t.markdownViewLabel ?? 'Show the file'}><button type="button" aria-pressed={markdownView === 'page'} onClick={() => setMarkdownViews((views) => ({ ...views, [selectedPath]: 'page' }))}>{t.markdownPage ?? 'View'}</button><button type="button" aria-pressed={markdownView === 'text'} onClick={() => setMarkdownViews((views) => ({ ...views, [selectedPath]: 'text' }))}>{t.markdownText ?? 'Text'}</button></div>}</div>
-  const editorWrapNode = <div className="editor-wrap">{isVisualizing ? <div className={`visualizer-frame${animationsEnabled ? ' visualizer-animated' : ''}`} ref={visualizerFrameRef}><div className="visualizer-view" ref={visualizerScrollRef} data-steady-height={compact ? (!steadyMeasureCurrent || steadyMeasure.pending.length > 0 ? 'measuring' : 'done') : undefined}><div className="visualizer-canvas" ref={visualizerCanvasRef}><FullValueContext.Provider value={fullValueAccess}><TreePeekContext.Provider value={treePeekAccess}>{rootFrame(currentStepView)}</TreePeekContext.Provider></FullValueContext.Provider>{animationsEnabled && closingBoxes.length > 0 && <div className="visualizer-closing-boxes">{closingBoxes.map((box) => <div key={box.id} className="visual-closing-box-ghost" style={{ left: box.left, top: box.top, width: box.width, height: box.height }} dangerouslySetInnerHTML={{ __html: box.html }} />)}</div>}{(connectorPaths.length > 0 || flights.length > 0) && <svg className="visualizer-connectors"><defs><marker id="visualizer-arrowhead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>{connectorPaths.map((connector, index) => connector.layer === 'canvas' && <path key={index} d={connector.d} markerEnd="url(#visualizer-arrowhead)" />)}{animationsEnabled && flights.map((flight) => flight.layer === 'canvas' && <path key={`flight-${flight.id}`} className="visual-flight-arrow" d={flight.d} markerEnd="url(#visualizer-arrowhead)" />)}</svg>}{animationsEnabled && flights.length > 0 && <div className="visualizer-flights">{flights.map((flight) => flight.layer === 'canvas' && <span key={flight.id} className="visual-flight-value" style={{ offsetPath: `path('${flight.d}')` }}>{flight.value}</span>)}</div>}</div>{steadyMeasureNode}</div>{showGlobalsFooter && <FullValueContext.Provider value={fullValueAccess}><GlobalsFooter entries={globalEntries} reserveEntries={finalGlobalEntries} valueKindLabels={valueKindLabels} definitionOf={globalDefinitionOf} monaco={monaco} frameRef={visualizerFrameRef} resetKey={visualTrace} /></FullValueContext.Provider>}{fullValueAccess.showTrees && <span id="glp-tree-peek-hint" hidden>{t.showTree ?? 'Show tree'}</span>}{treePeek.peek && fullValueAccess.trees.get(treePeek.peek.payload.value) && <div className="visualizer-globals-peek visualizer-tree-peek" id="glp-tree-peek" {...treePeek.boxProps}><GlobalsPeekTree tree={fullValueAccess.trees.get(treePeek.peek.payload.value)!} label={treePeek.peek.payload.value} /></div>}{(connectorPaths.some((connector) => connector.layer === 'frame') || flights.some((flight) => flight.layer === 'frame')) && <svg className="visualizer-connectors visualizer-connectors--frame"><defs><marker id="visualizer-arrowhead-frame" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>{connectorPaths.map((connector, index) => connector.layer === 'frame' && <path key={index} d={connector.d} markerEnd="url(#visualizer-arrowhead-frame)" />)}{animationsEnabled && flights.map((flight) => flight.layer === 'frame' && <path key={`flight-${flight.id}`} className="visual-flight-arrow" d={flight.d} markerEnd="url(#visualizer-arrowhead-frame)" />)}</svg>}{animationsEnabled && flights.some((flight) => flight.layer === 'frame') && <div className="visualizer-flights visualizer-flights--frame">{flights.map((flight) => flight.layer === 'frame' && <span key={flight.id} className="visual-flight-value" style={{ offsetPath: `path('${flight.d}')` }}>{flight.value}</span>)}</div>}</div> : <>{isMarkdown && markdownView === 'page' && <div className="markdown-page" tabIndex={0} aria-label={selectedPath} dangerouslySetInnerHTML={{ __html: markdownHtml }} />}<div className="editor-host" inert={isMarkdown && markdownView === 'page'}><Editor key="normal-editor" height="100%" language={selectedFile.kind === 'python' ? GLPYTHON_PYTHON : 'markdown'} theme={GLPYTHON_THEME} beforeMount={(instance) => { registerGlpythonPython(instance); defineGlpythonTheme(instance) }} value={selectedFile.code} onChange={updateCode} onMount={setNormalEditor} options={{ minimap: { enabled: false }, bracketPairColorization: { enabled: false }, fontSize: 15, lineHeight: 24, padding: { top: 22 }, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', scrollBeyondLastLine: false, smoothScrolling: true, automaticLayout: true, tabSize: 4, insertSpaces: true, detectIndentation: false, placeholder: t.editorPlaceholder ?? 'Type code here', unicodeHighlight: EDITOR_UNICODE_HIGHLIGHT, readOnly: selectedFile.readOnly === true, domReadOnly: selectedFile.readOnly === true, readOnlyMessage: { value: t.readOnlyFile ?? 'Read-only: this file can be read but not changed.' } }} /></div></>}</div>
+  const editorWrapNode = <div className="editor-wrap">{isVisualizing ? <div className={`visualizer-frame${animationsEnabled ? ' visualizer-animated' : ''}`} ref={visualizerFrameRef}><div className="visualizer-view" ref={visualizerScrollRef} data-steady-height={compact ? (!steadyMeasureCurrent || steadyMeasure.pending.length > 0 ? 'measuring' : 'done') : undefined}><div className="visualizer-canvas" ref={visualizerCanvasRef} {...oneStepCanvasEvents}><FullValueContext.Provider value={fullValueAccess}><TreePeekContext.Provider value={treePeekAccess}>{rootFrame(currentStepView)}</TreePeekContext.Provider></FullValueContext.Provider>{animationsEnabled && closingBoxes.length > 0 && <div className="visualizer-closing-boxes">{closingBoxes.map((box) => <div key={box.id} className="visual-closing-box-ghost" style={{ left: box.left, top: box.top, width: box.width, height: box.height }} dangerouslySetInnerHTML={{ __html: box.html }} />)}</div>}{(connectorPaths.length > 0 || flights.length > 0) && <svg className="visualizer-connectors"><defs><marker id="visualizer-arrowhead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>{connectorPaths.map((connector, index) => connector.layer === 'canvas' && <path key={index} d={connector.d} markerEnd="url(#visualizer-arrowhead)" />)}{animationsEnabled && flights.map((flight) => flight.layer === 'canvas' && <path key={`flight-${flight.id}`} className="visual-flight-arrow" d={flight.d} markerEnd="url(#visualizer-arrowhead)" />)}</svg>}{animationsEnabled && flights.length > 0 && <div className="visualizer-flights">{flights.map((flight) => flight.layer === 'canvas' && <span key={flight.id} className="visual-flight-value" style={{ offsetPath: `path('${flight.d}')` }}>{flight.value}</span>)}</div>}</div>{steadyMeasureNode}</div>{showGlobalsFooter && <FullValueContext.Provider value={fullValueAccess}><GlobalsFooter entries={globalEntries} reserveEntries={finalGlobalEntries} valueKindLabels={valueKindLabels} definitionOf={globalDefinitionOf} monaco={monaco} frameRef={visualizerFrameRef} resetKey={visualTrace} /></FullValueContext.Provider>}{fullValueAccess.showTrees && <span id="glp-tree-peek-hint" hidden>{t.showTree ?? 'Show tree'}</span>}{treePeek.peek && fullValueAccess.trees.get(treePeek.peek.payload.value) && <div className="visualizer-globals-peek visualizer-tree-peek" id="glp-tree-peek" {...treePeek.boxProps}><GlobalsPeekTree tree={fullValueAccess.trees.get(treePeek.peek.payload.value)!} label={treePeek.peek.payload.value} /></div>}{oneStepShown && <div className={`visualizer-globals-peek visualizer-one-step-peek${oneStepIsSplit(oneStepShown) ? ' visualizer-one-step-peek--split' : ''}`} id="glp-one-step-peek" {...oneStepPeek.boxProps}><FullValueContext.Provider value={fullValueAccess}>{oneStepPeekContent(oneStepShown)}</FullValueContext.Provider></div>}{(connectorPaths.some((connector) => connector.layer === 'frame') || flights.some((flight) => flight.layer === 'frame')) && <svg className="visualizer-connectors visualizer-connectors--frame"><defs><marker id="visualizer-arrowhead-frame" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>{connectorPaths.map((connector, index) => connector.layer === 'frame' && <path key={index} d={connector.d} markerEnd="url(#visualizer-arrowhead-frame)" />)}{animationsEnabled && flights.map((flight) => flight.layer === 'frame' && <path key={`flight-${flight.id}`} className="visual-flight-arrow" d={flight.d} markerEnd="url(#visualizer-arrowhead-frame)" />)}</svg>}{animationsEnabled && flights.some((flight) => flight.layer === 'frame') && <div className="visualizer-flights visualizer-flights--frame">{flights.map((flight) => flight.layer === 'frame' && <span key={flight.id} className="visual-flight-value" style={{ offsetPath: `path('${flight.d}')` }}>{flight.value}</span>)}</div>}</div> : <>{isMarkdown && markdownView === 'page' && <div className="markdown-page" tabIndex={0} aria-label={selectedPath} dangerouslySetInnerHTML={{ __html: markdownHtml }} />}<div className="editor-host" inert={isMarkdown && markdownView === 'page'}><Editor key="normal-editor" height="100%" language={selectedFile.kind === 'python' ? GLPYTHON_PYTHON : 'markdown'} theme={GLPYTHON_THEME} beforeMount={(instance) => { registerGlpythonPython(instance); defineGlpythonTheme(instance) }} value={selectedFile.code} onChange={updateCode} onMount={setNormalEditor} options={{ minimap: { enabled: false }, bracketPairColorization: { enabled: false }, fontSize: 15, lineHeight: 24, padding: { top: 22 }, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', scrollBeyondLastLine: false, smoothScrolling: true, automaticLayout: true, tabSize: 4, insertSpaces: true, detectIndentation: false, placeholder: t.editorPlaceholder ?? 'Type code here', unicodeHighlight: EDITOR_UNICODE_HIGHLIGHT, readOnly: selectedFile.readOnly === true, domReadOnly: selectedFile.readOnly === true, readOnlyMessage: { value: t.readOnlyFile ?? 'Read-only: this file can be read but not changed.' } }} /></div></>}</div>
   const consoleNode = <>{!hideOutputPanel && <section className="output-panel"><div className="output-heading"><div className="output-title"><SquareTerminal size={16} /><span>{t.output}</span>{runtimeState !== 'ready' && <span className={`runtime-badge${runtimeState === 'failed' ? ' runtime-badge--failed' : ''}`}><span className="pulse" /> {t.pyodideRuntime}</span>}</div>{Object.keys(project.files).length > 1 && <span className="output-hint">{t.runsFile(project.mainFile)}</span>}</div><div className="console" ref={outputRef} role="log" onScroll={(event) => { const element = event.currentTarget; consoleAtBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24 }}>{isVisualizing ? <pre className={compact ? 'visual-output-steady' : undefined}><span>{isAtErrorStep ? <>{visualStdout && !visualStdout.endsWith('\n') ? `${visualStdout}\n` : visualStdout}<span className="output-error">{visualTrace?.error}</span></> : visualStdout || t.noOutput}</span>{compact && <span className="visual-output-final" aria-hidden="true">{visualFinalOutput}</span>}</pre> : <><pre>{output}<ErrorHintNote hint={outputErrorHint} t={t} /></pre>{consoleEntries.map((entry) => entry.kind === 'tests' ? <div key={entry.id} data-console-entry={entry.id}><TestReportView report={entry.report} t={t} onVisualizeExample={workspaceCapabilities.visualization ? visualizeExample : null} /></div> : entry.kind === 'note' ? <p key={entry.id} className="console-note" role="note" data-console-entry={entry.id}>{entry.text}</p> : <pre key={entry.id} data-console-entry={entry.id}><ReplTranscriptEntry listTree={workspaceCapabilities.listTree} entry={entry} definitionHint={t.replDefinitionHint ?? 'Definitions belong in the file.'} t={t} onVisualize={workspaceCapabilities.visualization && entry.result && !entry.result.unparsed && !entry.result.untraced && !entry.stale ? () => visualizeReplEntry(entry.id) : undefined} busy={isBusy} /></pre>)}</>}{answeredInputLines.length > 0 && <pre className="console-answered">{answeredInputLines.join('\n')}</pre>}</div>{(workspaceCapabilities.repl || programInput) && <form className={`repl-line${programInput ? ' repl-line--program' : ''}`} onSubmit={(event) => { event.preventDefault(); if (programInput) respondToInput(false); else submitRepl() }}><span className="repl-prompt" aria-hidden="true">{programInput ? inputRequest : '>>>'}</span><input ref={inputFieldRef} className="repl-input" value={programInput ? inputValue : replInput} onChange={(event) => { if (programInput) { setInputValue(event.target.value) } else { setReplInput(event.target.value); setReplHistoryIndex(null) } }} onKeyDown={handleReplKeyDown} aria-label={programInput ? `${t.programInputLabel ?? 'Input for the program'}${inputRequest ? `: ${inputRequest}` : ''}` : t.replInputLabel ?? 'Python input'} spellCheck={false} autoComplete="off" autoCapitalize="off" autoCorrect="off" enterKeyHint="send" /></form>}</section>}</>
   // In the stacked layout the graphics show only while the program draws -
   // for a visualization: if it draws at all, so the panel doesn't appear in
