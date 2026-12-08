@@ -2842,6 +2842,86 @@ try {
     }
     await page.close()
   })
+  await testCase('p80-scopes-closures', async () => {
+    // P80: `global`, closures and `nonlocal` give Python's result in every
+    // view; in «Kasten» the globals footer follows a global assigned in a
+    // function, and an inner function's box lists the enclosing variables
+    // it uses after its own, «aus <function>» in their rows.
+    const label = 'scopes: global, closures, nonlocal'
+    const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const frame = page.frameLocator('#embed')
+    const programs = {
+      counter: ['n = 0\ndef counter():\n    global n\n    n = n + 1\n    print(n)\n\ncounter()\ncounter()\ncounter()\n', '1\n2\n3'],
+      closure: ["def outer_function(x):\n    # Outer function: takes 'x' and defines inner_function\n    def inner_function(y):\n        return x + y  # 'x' is remembered from outer_function\n    return inner_function  # Returns inner function (closure)\n\n# Create a closure with x = 10\nclosure = outer_function(10)\n\n# Call the closure with different values of 'y'\nprint(closure(5))\nprint(closure(20))\n", '15\n30'],
+      nonlocal: ['def make_counter():\n    count = 0\n    def inc():\n        nonlocal count\n        count = count + 1\n        return count\n    return inc\n\na = make_counter()\nb = make_counter()\nprint(a(), a(), a(), b())\n', '1 2 3 1'],
+    }
+    const next = frame.getByRole('button', { name: 'Nächster Schritt' })
+    const first = async () => { const button = frame.getByRole('button', { name: 'Erster Schritt' }); if (await button.isEnabled()) await button.click() }
+    const output = () => frame.locator('.output-panel pre').first().innerText()
+    // Each call box's rows: [frame id, [[name, value, «aus …» or null]]].
+    const boxRows = () => frame.locator('.visualizer-view > .visualizer-canvas .frame-box[data-frame-id]').evaluateAll((boxes) => boxes.filter((box) => box.querySelector(':scope > .frame-vars')).map((box) => [box.dataset.frameId, [...box.querySelectorAll(':scope > .frame-vars > .locals-row')].map((row) => [row.querySelector('.locals-name').innerText, row.querySelector('.locals-value').innerText, row.querySelector('.locals-from')?.innerText ?? null])]))
+    try {
+      for (const [name, [source, printed]] of Object.entries(programs)) {
+        await visualize(page, frame, source)
+        for (const view of ['Kasten', 'Ersetzung', 'Baum', 'Kasten mit Bäumen']) {
+          await showView(frame, view)
+          await last(frame)
+          assert.equal((await output()).trim(), printed, `${name} in «${view}»: Python's output`)
+          assert.equal(await frame.locator('.visual-error-message').count(), 0, `${name} in «${view}»: no error`)
+        }
+      }
+
+      // Bug 1: n in the footer, 0 to 3, in «Kasten».
+      await visualize(page, frame, programs.counter[0])
+      await showView(frame, 'Kasten')
+      await first()
+      const shown = []
+      for (let more = true; more; more = await next.isEnabled() && (await next.click(), true)) {
+        const value = await frame.locator('.visualizer-globals .locals-row[data-name="n"] .locals-value').innerText().catch(() => null)
+        if (value !== null && value !== '…' && shown.at(-1) !== value) shown.push(value)
+      }
+      assert.deepEqual(shown, ['0', '1', '2', '3'], 'counter: n in the footer')
+
+      // Bug 2: closure(5) shows y 5, then x 10 aus outer_function.
+      await visualize(page, frame, programs.closure[0])
+      await showView(frame, 'Kasten')
+      await first()
+      const seen = []
+      for (let more = true; more; more = await next.isEnabled() && (await next.click(), true)) {
+        for (const [, rows] of await boxRows()) if (rows.some(([, , from]) => from)) seen.push(JSON.stringify(rows))
+      }
+      assert.ok(seen.includes(JSON.stringify([['y', '5', null], ['x', '10', 'aus outer_function']])), `closure(5): its rows (${[...new Set(seen)].join(' | ')})`)
+      assert.ok(seen.includes(JSON.stringify([['y', '20', null], ['x', '10', 'aus outer_function']])), 'closure(20): its rows')
+      const style = await (async () => {
+        await first()
+        for (let more = true; more; more = await next.isEnabled() && (await next.click(), true)) {
+          const from = frame.locator('.locals-from').first()
+          if (await from.count()) return from.evaluate((element) => ({ color: getComputedStyle(element).color, row: element.parentElement.getBoundingClientRect().height, name: element.parentElement.querySelector('.locals-name').getBoundingClientRect().height }))
+        }
+        return null
+      })()
+      assert.ok(style && style.row < style.name * 2, `«aus outer_function» in the variable's own row (${JSON.stringify(style)})`)
+
+      // nonlocal: count aus make_counter at the end of each inc() box.
+      await visualize(page, frame, programs.nonlocal[0])
+      await showView(frame, 'Kasten')
+      await first()
+      const lastCount = new Map()
+      for (let more = true; more; more = await next.isEnabled() && (await next.click(), true)) {
+        for (const [frameId, rows] of await boxRows()) {
+          const row = rows.find(([rowName, , from]) => rowName === 'count' && from === 'aus make_counter')
+          if (row) lastCount.set(frameId, row[1])
+        }
+      }
+      assert.deepEqual([...lastCount.values()], ['1', '2', '3', '1'], 'count aus make_counter: 1, 2, 3 for a, 1 for b')
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+    await page.close()
+  })
   await testCase('p74b-output-leading-spaces', async () => {
     // P74 B (P59.2): a Run's output keeps its first line's leading spaces,
     // and the lines after it stay as printed. The run's final output

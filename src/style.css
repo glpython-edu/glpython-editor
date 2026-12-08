@@ -183,6 +183,8 @@
 .locals-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; padding: 6px 12px; font: inherit; border-bottom: 1px solid var(--glp-border); }
 .locals-row:last-child { border-bottom: 0; }
 .locals-name { color: var(--glp-text); font-weight: 600; }
+/* «aus outer_function» after an enclosing variable's value (P80). */
+.locals-from { color: var(--glp-text-muted); font: 12px/1.3 var(--glp-font-ui); white-space: nowrap; }
 .locals-value { color: var(--glp-text); overflow-wrap: anywhere; }
 /* «Funktion» etc. aren't values: they move below a long name rather than
    break inside the word. */

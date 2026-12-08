@@ -5,7 +5,7 @@ import type { Monaco, OnMount } from '@monaco-editor/react'
 import { AlertTriangle, BookOpen, Copy, Square, FileCode2, FlaskConical, Images, Lock, PanelRightClose, PanelRightOpen, ChevronLeft, ChevronRight, Ellipsis, Play, RotateCcw, SkipBack, SkipForward, Sparkles, SquareTerminal, Terminal, Workflow, X } from 'lucide-react'
 import { projectImportsGturtle, type Project } from './project'
 import { GraphicsWindow, type TurtleCommand } from './GraphicsWindow'
-import { buildAnnotationsUpTo, buildEvaluationChain, buildExecutedLinesUpTo, buildLocalsUpTo, buildSubstitutionsUpTo, collapseDeepCallChain, globalDefinitionSource, traceHasGlobals, withSessionGlobals, hasEvaluationChain, fullValuesUpTo, valueTreesUpTo, hiddenRangesWithin, removedLines, computeLineOffsets, computeOpenFramesUpTo, indexAstNodes, lineNumberAtOffset, locateNodeRenderedRange, nodeRange, renderFrameSource, substitutionModeSteps, indexShowingStep, stepAtPosition, oneStepFrameTrace, oneStepHasInside, ONE_STEP_FIRST_FRAME_ID, stepPosition, type StepPosition, type AstNode, type CollapsedCalls, type FullValue, type ImportedFunction, type OpenFrame, type BoxReason, type TraceResult, type TraceStep, type VisualizerMode, type CallDisplay } from './visualizer'
+import { buildAnnotationsUpTo, buildEvaluationChain, buildExecutedLinesUpTo, buildLocalsUpTo, enclosingVariables, buildSubstitutionsUpTo, collapseDeepCallChain, globalDefinitionSource, traceHasGlobals, withSessionGlobals, hasEvaluationChain, fullValuesUpTo, valueTreesUpTo, hiddenRangesWithin, removedLines, computeLineOffsets, computeOpenFramesUpTo, indexAstNodes, lineNumberAtOffset, locateNodeRenderedRange, nodeRange, renderFrameSource, substitutionModeSteps, indexShowingStep, stepAtPosition, oneStepFrameTrace, oneStepHasInside, ONE_STEP_FIRST_FRAME_ID, stepPosition, type StepPosition, type AstNode, type CollapsedCalls, type FullValue, type ImportedFunction, type OpenFrame, type BoxReason, type TraceResult, type TraceStep, type VisualizerMode, type CallDisplay } from './visualizer'
 import { tokenizePythonFragment, tokenizePythonLines } from './pyHighlight'
 import { GLPYTHON_PYTHON, registerGlpythonPython } from './pythonLanguage'
 import { defineGlpythonTheme, GLPYTHON_THEME } from './monacoTheme'
@@ -88,6 +88,8 @@ type CoreStrings = {
   visualizerEffect?: string
   visualizerPrinted?: string
   visualizerRecursionTooDeep?: string
+  // After a variable of an enclosing function in a call box (P80).
+  visualizerFromEnclosing?: (owner: string) => string
   // A Markdown tab's switch (with the host's renderMarkdown): its label, and
   // the file as a page or as its text.
   markdownViewLabel?: string
@@ -1106,6 +1108,8 @@ type FrameProps = {
   // A short note at the end of the failing line («Rekursion zu tief» for a
   // RecursionError: in a one-step call's box, P78, and the error step, P79).
   errorLineNote?: string | null
+  // «aus outer_function» after an enclosing variable's value (P80).
+  enclosingLabel?: (owner: string) => string
   // The hint shown below the error message (an ErrorHintNote), if any.
   errorHint?: ReactNode
 }
@@ -1123,7 +1127,7 @@ type FrameProps = {
 // call site - real DOM in normal flow, so surrounding text/lines reflow
 // automatically.
 function Frame(props: FrameProps) {
-  const { frameId, path, scope, errorHint, openFrames, nodeIndexByFile, visualSources, trace, uptoStep, currentStep, nextStep, monaco, valueKindLabels, hiddenRanges, declareTarget, pendingCallLocals, errorStep, collapsedCalls, collapsedCallsLabel, substitutionMode, boxHint, insideBox, inlineMarkClass, activeHost, errorHost, finalNote, trees, errorLineNote } = props
+  const { frameId, path, scope, errorHint, openFrames, nodeIndexByFile, visualSources, trace, uptoStep, currentStep, nextStep, monaco, valueKindLabels, hiddenRanges, declareTarget, pendingCallLocals, errorStep, collapsedCalls, collapsedCallsLabel, substitutionMode, boxHint, insideBox, inlineMarkClass, activeHost, errorHost, finalNote, trees, errorLineNote, enclosingLabel } = props
   const nodeIndex = nodeIndexByFile.get(path)
   const source = visualSources[path]
   if (!nodeIndex || source === undefined) return null
@@ -1257,14 +1261,18 @@ function Frame(props: FrameProps) {
   if (declareTarget && declareTarget.frameId === frameId && !localEntries.some(([name]) => name === declareTarget.varName)) {
     localEntries.push([declareTarget.varName, null])
   }
+  // The enclosing variables the function uses (P80) after its own, each
+  // «aus <function>» in its row.
+  const enclosing = scope.kind === 'call' ? enclosingVariables(trace, frameId) : {}
   if (pendingCallLocals && pendingCallLocals.frameId === frameId) {
     for (const paramName of pendingCallLocals.paramNames) {
       if (!localEntries.some(([name]) => name === paramName)) localEntries.push([paramName, null])
     }
   }
+  if (Object.keys(enclosing).length > 0) localEntries.sort(([a], [b]) => Number(a in enclosing) - Number(b in enclosing))
 
   // Children of a box (or of an inline call inside one) are inside a box.
-  const childFrameProps = { errorHint, openFrames, nodeIndexByFile, visualSources, trace, uptoStep, currentStep, nextStep, monaco, valueKindLabels, hiddenRanges, declareTarget, pendingCallLocals, errorStep, collapsedCalls, collapsedCallsLabel, substitutionMode, boxHint, activeHost, errorHost, trees, errorLineNote, insideBox: insideBox || scope.kind === 'call' }
+  const childFrameProps = { errorHint, openFrames, nodeIndexByFile, visualSources, trace, uptoStep, currentStep, nextStep, monaco, valueKindLabels, hiddenRanges, declareTarget, pendingCallLocals, errorStep, collapsedCalls, collapsedCallsLabel, substitutionMode, boxHint, activeHost, errorHost, trees, errorLineNote, enclosingLabel, insideBox: insideBox || scope.kind === 'call' }
   const markedRanges = errorRanges.length > 0 ? errorRanges : nextStepRanges
   const inlineMarkFor = (frame: OpenFrame) => {
     const range = childRanges.find((child) => child.frame?.frameId === frame.frameId)
@@ -1397,7 +1405,7 @@ function Frame(props: FrameProps) {
       {!isModule && localEntries.length > 0 && <>
         <div className="frame-divider" />
         <div className="frame-vars">
-          {localEntries.map(([name, value]) => <div className="locals-row" key={name} data-name={name}><span className="locals-name">{name}</span>{value === null ? <span className="locals-value locals-value-pending" key="pending">{'\u2026'}</span> : valueKindText(valueKindLabels, value) !== null ? <span className="locals-value locals-value-kind" key={value}>{valueKindText(valueKindLabels, value)}</span> : <LocalsValue key={value} name={name} value={value} className="locals-value" peekKey={`${frameId}:${name}`} />}</div>)}
+          {localEntries.map(([name, value]) => <div className="locals-row" key={name} data-name={name}><span className="locals-name">{name}</span>{value === null ? <span className="locals-value locals-value-pending" key="pending">{'\u2026'}</span> : valueKindText(valueKindLabels, value) !== null ? <span className="locals-value locals-value-kind" key={value}>{valueKindText(valueKindLabels, value)}</span> : <LocalsValue key={value} name={name} value={value} className="locals-value" peekKey={`${frameId}:${name}`} />}{name in enclosing && <span className="locals-from">{enclosingLabel ? enclosingLabel(enclosing[name]) : `from ${enclosing[name]}`}</span>}</div>)}
         </div>
       </>}
     </div>
@@ -2642,6 +2650,7 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
   // a marked run of code is drawn without its syntax colours, which gave
   // the next step away). What the step shows - a call box one step early,
   // a variable about to be assigned - comes from the view, not from this.
+  const enclosingLabel = (owner: string) => t.visualizerFromEnclosing?.(owner) ?? `from ${owner}`
   // «Rekursion zu tief» at a RecursionError's failing line (P78, P79).
   const recursionNoteFor = (step: TraceStep | null) => step && /^RecursionError\b/.test(step.label) ? t.visualizerRecursionTooDeep ?? 'Recursion too deep' : null
   const rootFrame = (view: StepView, unmarked = false) => {
@@ -2649,7 +2658,7 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
       ? t.visualizerCollapsedCalls?.(view.collapsedCalls.hiddenCount, view.collapsedCalls.callText)
         ?? `\u2026 ${view.collapsedCalls.hiddenCount} more calls${view.collapsedCalls.callText ? ` of ${view.collapsedCalls.callText}` : ''} \u2026`
       : ''
-    return <Frame frameId={0} path={visualRootPath ?? project.mainFile} scope={{ kind: 'module' }} openFrames={view.framesForRender} nodeIndexByFile={astIndexByFile} visualSources={visualSources} trace={visualTrace?.trace ?? []} uptoStep={view.currentStep?.step ?? -1} currentStep={view.currentStep} nextStep={unmarked ? null : view.nextStep} monaco={monaco} valueKindLabels={valueKindLabels} hiddenRanges={visualTrace?.hidden ?? {}} declareTarget={view.declareTarget} pendingCallLocals={view.pendingCallLocals} errorStep={view.isAtErrorStep ? errorTraceStep : null} collapsedCalls={view.collapsedCalls} collapsedCallsLabel={collapsedLabel} substitutionMode={substitutionMode} boxHint={boxHintFor} trees={treeMode ? { active: view.activeTrees, framesAt: treeFramesAt } : null} insideBox={false} activeHost={view.activeHost} errorHost={view.errorHost} errorLineNote={view.isAtErrorStep ? recursionNoteFor(errorTraceStep) : null} finalNote={finalNoteAt(view)} errorHint={view.isAtErrorStep && visualTrace?.errorHint && t.errorHint?.(visualTrace.errorHint, 'other') ? <ErrorHintNote hint={visualTrace.errorHint} t={t} /> : null} />
+    return <Frame frameId={0} path={visualRootPath ?? project.mainFile} scope={{ kind: 'module' }} openFrames={view.framesForRender} nodeIndexByFile={astIndexByFile} visualSources={visualSources} trace={visualTrace?.trace ?? []} uptoStep={view.currentStep?.step ?? -1} currentStep={view.currentStep} nextStep={unmarked ? null : view.nextStep} monaco={monaco} valueKindLabels={valueKindLabels} hiddenRanges={visualTrace?.hidden ?? {}} declareTarget={view.declareTarget} pendingCallLocals={view.pendingCallLocals} errorStep={view.isAtErrorStep ? errorTraceStep : null} collapsedCalls={view.collapsedCalls} collapsedCallsLabel={collapsedLabel} substitutionMode={substitutionMode} boxHint={boxHintFor} trees={treeMode ? { active: view.activeTrees, framesAt: treeFramesAt } : null} insideBox={false} activeHost={view.activeHost} errorHost={view.errorHost} errorLineNote={view.isAtErrorStep ? recursionNoteFor(errorTraceStep) : null} enclosingLabel={enclosingLabel} finalNote={finalNoteAt(view)} errorHint={view.isAtErrorStep && visualTrace?.errorHint && t.errorHint?.(visualTrace.errorHint, 'other') ? <ErrorHintNote hint={visualTrace.errorHint} t={t} /> : null} />
   }
   // What a call evaluated in one step did inside (P76): the boxes of its
   // calls at the moment of the error, one inside the other, as «Kasten»
@@ -2670,7 +2679,7 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
     const recursionNote = errorAt ? recursionNoteFor(errorAt) : null
     const collapsedLabel = collapsed ? t.visualizerCollapsedCalls?.(collapsed.hiddenCount, collapsed.callText) ?? `\u2026 ${collapsed.hiddenCount} more calls${collapsed.callText ? ` of ${collapsed.callText}` : ''} \u2026` : ''
     return <>
-      {frameTrace && errorAt && openFrames && <div className="visualizer-one-step-frames"><Frame frameId={ONE_STEP_FIRST_FRAME_ID} path={frameTrace[0].funcDefPath ?? ''} scope={{ kind: 'call', funcDefNodeId: frameTrace[0].funcDefNodeId ?? -1 }} openFrames={openFrames} nodeIndexByFile={astIndexByFile} visualSources={visualSources} trace={frameTrace} uptoStep={errorAt.step} currentStep={errorAt} nextStep={null} monaco={monaco} valueKindLabels={valueKindLabels} hiddenRanges={visualTrace?.hidden ?? {}} declareTarget={null} pendingCallLocals={null} errorStep={errorAt} collapsedCalls={collapsed} collapsedCallsLabel={collapsedLabel} substitutionMode={false} boxHint={boxHintFor} trees={null} insideBox activeHost={null} errorHost={null} errorLineNote={recursionNote} /></div>}
+      {frameTrace && errorAt && openFrames && <div className="visualizer-one-step-frames"><Frame frameId={ONE_STEP_FIRST_FRAME_ID} path={frameTrace[0].funcDefPath ?? ''} scope={{ kind: 'call', funcDefNodeId: frameTrace[0].funcDefNodeId ?? -1 }} openFrames={openFrames} nodeIndexByFile={astIndexByFile} visualSources={visualSources} trace={frameTrace} uptoStep={errorAt.step} currentStep={errorAt} nextStep={null} monaco={monaco} valueKindLabels={valueKindLabels} hiddenRanges={visualTrace?.hidden ?? {}} declareTarget={null} pendingCallLocals={null} errorStep={errorAt} collapsedCalls={collapsed} collapsedCallsLabel={collapsedLabel} substitutionMode={false} boxHint={boxHintFor} trees={null} insideBox activeHost={null} errorHost={null} errorLineNote={recursionNote} enclosingLabel={enclosingLabel} /></div>}
       {/* What the call did (P77): the course's «Wirkung», printing first. */}
       {end > start && <div className="visualizer-one-step-effect">
         <div className="visualizer-one-step-heading">{t.visualizerEffect ?? 'Effect'}</div>
