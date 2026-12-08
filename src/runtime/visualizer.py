@@ -125,6 +125,14 @@ def _glpython_abbreviated_repr(value, level, depth, active):
   return f"{{{inner}}}" if kind is set else f"frozenset({{{inner}}})"
 
 def _glpython_safe_repr(value, limit=160):
+  # A function reads as its name (P81), its step says which one it is
+  # (valueFunction, for the box that explains it).
+  key = _glpython_function_key(value)
+  if key is not None:
+    name = getattr(value, "__name__", None)
+    if isinstance(name, str):
+      _glpython_pending_functions[name] = key
+      return name
   try:
     text = value.__name__ if isinstance(value, type) else repr(value)
   except Exception:
@@ -176,10 +184,11 @@ def _glpython_describe_for_locals_panel(value):
   # (e.g. "<function fact at 0x7f3a2c0a1b80>") that's irrelevant to a
   # learner - the vars panel only needs to communicate *what kind of thing*
   # the name refers to, not its identity/address.
-  if isinstance(value, _GlpythonFunction):
+  key = _glpython_function_key(value)
+  if key is not None:
+    return key
+  if isinstance(value, (_glpython_types.FunctionType, _glpython_types.BuiltinFunctionType, _glpython_types.MethodType, _GlpythonFunction)):
     return "function"
-  if isinstance(value, (_glpython_types.FunctionType, _glpython_types.BuiltinFunctionType, _glpython_types.MethodType)):
-    return _glpython_imported_function(value) or "function"
   if isinstance(value, type):
     return "class"
   if isinstance(value, _glpython_types.ModuleType):
@@ -232,6 +241,69 @@ def _glpython_imported_function(value):
     _glpython_functions[key] = {"name": name, "signature": signature, "doc": doc or None, "origin": origin}
   return key
 
+# The functions the visualizer shows (P81): by their name, and a box on
+# hover tells which one - "function#<n>" for one of the program's own, with
+# where it was defined and the variables it keeps (its cells), or the
+# imported one's key (_glpython_imported_function). The trace's
+# "functionValues" says {key: {name, definedIn, cells: [[name, cell key]]}};
+# each step carries the kept variables' values that changed ("cells": {cell
+# key: value text}), so the box follows them.
+_GLPYTHON_FUNCTION_TYPES = (_glpython_types.FunctionType, _glpython_types.BuiltinFunctionType, _glpython_types.MethodType)
+_glpython_function_values = {}
+_glpython_function_ids = {}
+_glpython_cell_ids = {}
+_glpython_cells_shown = {}
+_glpython_pending_functions = {}
+
+def _glpython_function_key(value):
+  if isinstance(value, _GLPYTHON_FUNCTION_TYPES):
+    imported = _glpython_imported_function(value)
+    if imported is not None:
+      return imported
+  elif not isinstance(value, _GlpythonFunction):
+    return None
+  # The program's own, or a method of a built-in type ("xs.append").
+  known = _glpython_function_ids.get(id(value))
+  if known is not None:
+    return known[0]
+  key = f"function#{len(_glpython_function_ids) + 1}"
+  # The function stays alive with its id, so the id isn't reused.
+  _glpython_function_ids[id(value)] = (key, value)
+  if isinstance(value, _GlpythonFunction):
+    qualname = value._glpython_qualname
+    cells = [(name, cell.real) for name, cell in value.cells.items()]
+  else:
+    func = getattr(value, "__func__", value)
+    qualname = getattr(func, "__qualname__", "") or ""
+    code = getattr(func, "__code__", None)
+    cells = [(name, cell) for name, cell in zip(code.co_freevars, func.__closure__ or ()) if not name.startswith("__")] if code is not None else []
+  defined_in = qualname.rsplit(".<locals>.", 1)[0].rsplit(".", 1)[-1] if ".<locals>." in qualname else None
+  entry_cells = []
+  for name, real in cells:
+    cell_key = _glpython_cell_ids.get(id(real))
+    if cell_key is None:
+      cell_key = f"cell#{len(_glpython_cell_ids) + 1}"
+      _glpython_cell_ids[id(real)] = cell_key
+      _glpython_cells_shown[cell_key] = [real, None]
+    entry_cells.append([name, cell_key])
+  _glpython_function_values[key] = {"name": getattr(value, "__name__", qualname), "definedIn": defined_in, "cells": entry_cells}
+  return key
+
+# The kept variables' values that changed since the last recorded step.
+def _glpython_changed_cells():
+  changed = {}
+  for cell_key, shown in _glpython_cells_shown.items():
+    try:
+      value = shown[0].cell_contents
+    except ValueError:
+      text = None
+    else:
+      text = _glpython_describe_for_locals_panel(value)
+    if text != shown[1]:
+      shown[1] = text
+      changed[cell_key] = text
+  return changed
+
 # The trees of the panel's values that read as one (_glpython_tree_of), for
 # "listtree": like the full values, the next recorded step gets them as
 # "trees" ({shown text: index into the trace's "trees"}), each tree stored
@@ -271,15 +343,37 @@ class _GlpythonCell:
   # A variable of a call that an inner function uses: its value, the name,
   # the function it belongs to («aus outer_function») and that call's frame
   # and scope (whose box shows it while it is open). An object of its own,
-  # so a later view can draw it.
-  __slots__ = ("value", "name", "owner", "owner_frame_id", "owner_scope")
+  # so a later view can draw it. Its value lives in a real Python cell
+  # (P81), which the code real Python runs for the visualizer shares (a
+  # lambda in a comprehension, a generator, a class's methods), so both
+  # always see the same variable.
+  __slots__ = ("real", "name", "owner", "owner_frame_id", "owner_scope")
 
-  def __init__(self, name, owner, value=_GLPYTHON_EMPTY):
-    self.value = value
+  def __init__(self, name, owner, value=_GLPYTHON_EMPTY, real=None):
+    self.real = real if real is not None else _glpython_types.CellType()
+    if value is not _GLPYTHON_EMPTY:
+      self.real.cell_contents = value
     self.name = name
     self.owner = owner
     self.owner_frame_id = None
     self.owner_scope = None
+
+  @property
+  def value(self):
+    try:
+      return self.real.cell_contents
+    except ValueError:
+      return _GLPYTHON_EMPTY
+
+  @value.setter
+  def value(self, value):
+    if value is _GLPYTHON_EMPTY:
+      try:
+        del self.real.cell_contents
+      except ValueError:
+        pass
+    else:
+      self.real.cell_contents = value
 
   def __repr__(self):
     return f"<cell {self.name} of {self.owner}>"
@@ -299,6 +393,9 @@ class _GlpythonScope:
     self.free = {}
     self.declared_globals = frozenset()
     self.local_names = frozenset()
+    # A call's: its function's qualified name, for what real Python
+    # defines in it ("f.<locals>.K").
+    self.qualname = None
 
   def get(self, name):
     scope = self
@@ -392,9 +489,10 @@ _glpython_module_scope = None
 # A call's scope: its parameters, a cell for each of its variables an inner
 # function uses (a parameter's in its place), the cells of the function's
 # closure.
-def _glpython_make_function_scope(vars_dict, info=None, cells=None, owner="?"):
+def _glpython_make_function_scope(vars_dict, info=None, cells=None, owner="?", qualname=None):
   scope = _GlpythonScope(vars_dict, parent=None, kind="function")
   scope.module_scope = _glpython_module_scope
+  scope.qualname = qualname or owner
   if info is not None:
     scope.local_names = info.local_names
     scope.declared_globals = info.declared_globals
@@ -433,8 +531,14 @@ def _glpython_declared(node, kind):
     stack.extend(ast.iter_child_nodes(child))
   return frozenset(names)
 
+# Its local names as the function's own scope has them: the code object
+# also lists an inlined comprehension's variables (Python 3.12, PEP 709),
+# which outside the comprehension are the module's (P81).
 def _glpython_info_from_code(node, code):
-  return _GlpythonScopeInfo(frozenset(code.co_varnames) | frozenset(code.co_cellvars), tuple(code.co_cellvars), tuple(code.co_freevars), _glpython_declared(node, ast.Global))
+  own = _glpython_local_names(node)
+  if own is None:
+    own = frozenset(code.co_varnames) | frozenset(code.co_cellvars)
+  return _GlpythonScopeInfo(own, tuple(name for name in code.co_cellvars if name in own), tuple(code.co_freevars), _glpython_declared(node, ast.Global))
 
 # Compiles a function defined in the module (or in a class) with
 # everything defined inside it, and notes on each of their nodes what
@@ -449,7 +553,7 @@ def _glpython_analyze_scopes(root):
     except (TypeError, ValueError):
       code = compile(ast.fix_missing_locations(_copy.deepcopy(module)), "<glpython-scopes>", "exec")
   except SyntaxError:
-    root._glpython_scope = _GlpythonScopeInfo(_glpython_local_names(root) if not isinstance(root, ast.Lambda) else frozenset(a.arg for a in root.args.args), (), (), _glpython_declared(root, ast.Global))
+    root._glpython_scope = _GlpythonScopeInfo(_glpython_local_names(root) or frozenset(), (), (), _glpython_declared(root, ast.Global))
     return
   codes = {}
   def collect(code_object):
@@ -472,20 +576,30 @@ def _glpython_scope_info(node):
   info = getattr(node, "_glpython_scope", None)
   if info is None:
     _glpython_analyze_scopes(node)
-    info = getattr(node, "_glpython_scope", None) or _GlpythonScopeInfo(_glpython_local_names(node) if not isinstance(node, ast.Lambda) else frozenset())
+    info = getattr(node, "_glpython_scope", None) or _GlpythonScopeInfo(_glpython_local_names(node) or frozenset())
     node._glpython_scope = info
   return info
 
-# The names local to a function, as Python's compiler decides them
-# (parameters and every name the body assigns, minus global/nonlocal ones).
+# The names local to a function's own scope, as Python's symbol table has
+# them (parameters and every name the body binds, minus global/nonlocal
+# ones; not a comprehension's variables), or None. The function is compiled
+# on its own, its `nonlocal`s as `global`s (only its own locals matter).
+class _GlpythonNonlocalAsGlobal(ast.NodeTransformer):
+  def visit_Nonlocal(self, node):
+    return ast.Global(names=node.names)
+
 def _glpython_local_names(node):
+  import copy
   import symtable
-  definition = ast.FunctionDef(name="_glpython_function", args=node.args, body=node.body, decorator_list=[], returns=None, type_params=[])
+  body = [ast.Return(value=node.body)] if isinstance(node, ast.Lambda) else node.body
+  definition = ast.FunctionDef(name="_glpython_function", args=node.args, body=body, decorator_list=[], returns=None, type_params=[])
   try:
+    definition = _GlpythonNonlocalAsGlobal().visit(copy.deepcopy(definition))
     table = symtable.symtable(ast.unparse(ast.fix_missing_locations(ast.Module(body=[definition], type_ignores=[]))), "<glpython>", "exec")
-    return frozenset(table.get_children()[0].get_locals())
-  except (SyntaxError, IndexError):
-    return frozenset()
+    function = table.get_children()[0]
+    return frozenset(name for name in function.get_identifiers() if function.lookup(name).is_local())
+  except (SyntaxError, IndexError, RecursionError):
+    return None
 
 # ---------------------------------------------------------------------------
 # Step recording. Every recorded step captures a source span (line/col) and,
@@ -586,6 +700,13 @@ def _glpython_pos(node):
 
 def _glpython_append_step(entry):
   _glpython_attach_frame_locals(entry)
+  if entry.get("valueText") is not None and entry["valueText"] in _glpython_pending_functions:
+    entry["valueFunction"] = _glpython_pending_functions[entry["valueText"]]
+  _glpython_pending_functions.clear()
+  if _glpython_cells_shown:
+    changed = _glpython_changed_cells()
+    if changed:
+      entry["cells"] = changed
   if _glpython_pending_abbreviations:
     entry["fullValues"] = dict(_glpython_pending_abbreviations)
     _glpython_pending_abbreviations.clear()
@@ -756,13 +877,13 @@ def _glpython_record_call_enter(call_node, glpython_function, frame_id, parent_f
   entry = {
     "step": _glpython_step_count,
     "path": _glpython_current_path,
-    "func": glpython_function.__name__,
+    "func": glpython_function._glpython_name,
     "line": line,
     "endLine": end_line if end_line is not None else line,
     "col": col if col is not None else 0,
     "endCol": end_col if end_col is not None else 0,
     "kind": "call-enter",
-    "label": f"def {glpython_function.__name__}(...)",
+    "label": f"def {glpython_function._glpython_name}(...)",
     "nodeId": getattr(call_node, "_glpython_id", None),
     "valueText": None,
     "locals": extra_locals or {},
@@ -840,54 +961,128 @@ def _glpython_current_func():
   return _glpython_current_func_stack[-1]
 
 # ---------------------------------------------------------------------------
-# Fallback: compiles/evaluates a single AST node against the current scope
-# using the real Python compiler. Used for constructs without a dedicated
-# hand-written handler yet (this is the designed extension point - moving a
-# node type out of the fallback just means adding a case to _EXPR_HANDLERS /
-# _STMT_HANDLERS below).
+# Fallback: what the visualizer doesn't step through (a comprehension, a
+# class body, an import, ...) real Python runs, in one step (P81). It runs
+# against the live variables, as the program would: at the module's level
+# in the module's own dict, in a call inside a function made for it whose
+# parameters are the call's variables, whose free variables are the call's
+# cells (_GlpythonCell's real cells, so a lambda or generator it makes shares
+# them) and whose `global`s are the call's. What it binds or deletes is
+# written back. This is the designed extension point: moving a node type out
+# of it just means adding a case to _EXPR_HANDLERS / _STMT_HANDLERS below.
 # ---------------------------------------------------------------------------
-def _glpython_flatten_scope(scope):
-  merged = {}
-  cursor = scope
-  chain = []
-  while cursor is not None:
-    chain.append(cursor)
-    cursor = cursor.module_scope if cursor.kind == "function" else cursor.parent
-  for frame in reversed(chain):
-    if frame.kind == "function":
-      merged.update(frame.free_items())
-      merged.update(frame.own_items())
-    else:
-      merged.update(frame.vars)
-  return merged
+_GLPYTHON_PART_PREFIX = "_glpython_outer.<locals>._glpython_part"
 
-def _glpython_fallback_eval(node, scope):
-  expr = ast.Expression(body=node)
-  ast.fix_missing_locations(expr)
-  code = compile(expr, "<glpython>", "eval")
-  return eval(code, _glpython_flatten_scope(scope))
+# A code object with the qualified names Python would give what it defines
+# ("f.<locals>.K" for a class K defined in f, not the wrapper's).
+# (A class body sets its __qualname__ from a constant.)
+def _glpython_requalify(code, qualname):
+  def rename(name):
+    return qualname + name[len(_GLPYTHON_PART_PREFIX):] if name.startswith(_GLPYTHON_PART_PREFIX + ".") or name == _GLPYTHON_PART_PREFIX else name
+  consts = tuple(_glpython_requalify(const, qualname) if isinstance(const, _glpython_types.CodeType) else rename(const) if isinstance(const, str) else const for const in code.co_consts)
+  return code.replace(co_consts=consts, co_qualname=rename(code.co_qualname))
 
-def _glpython_fallback_exec(node, scope):
-  module = ast.Module(body=[node], type_ignores=[])
+def _glpython_part_code(statements, value, cells, params, unbound, declared_globals, qualname):
+  lines = ["def _glpython_outer():"]
+  lines.append("  " + (" = ".join(cells) + " = None" if cells else "pass"))
+  lines.append(f"  def _glpython_part({', '.join(params + ['*', '_glpython_out'])}):")
+  if cells:
+    lines.append(f"    nonlocal {', '.join(cells)}")
+  if declared_globals:
+    lines.append(f"    global {', '.join(declared_globals)}")
+  if unbound:
+    # Local to the call, not yet bound: reading one fails as in the call.
+    lines.append("    if False:")
+    lines.append("      " + " = ".join(unbound) + " = None")
+  lines.append("    try:")
+  lines.append("      pass")
+  lines.append("    finally:")
+  lines.append("      _glpython_out.update(locals())")
+  lines.append("  return _glpython_part")
+  module = ast.parse("\n".join(lines))
+  attempt = module.body[0].body[-2].body[-1]
+  attempt.body = list(statements) + ([ast.Return(value=value, lineno=value.lineno, col_offset=value.col_offset, end_lineno=value.end_lineno, end_col_offset=value.end_col_offset)] if value is not None else [])
   ast.fix_missing_locations(module)
   code = compile(module, "<glpython>", "exec")
-  env = _glpython_flatten_scope(scope)
-  before = dict(env)
-  exec(code, env)
-  # Write back any names the fallback statement touched so subsequent
-  # hand-rolled statements see the effects (best-effort: module-level and
-  # local names only, matching this interpreter's simplified scoping model).
-  # A dunder name only if the statement set it ("import __main__").
-  for name, value in env.items():
-    if name.startswith("__") and (name == "__builtins__" or (name in before and before[name] is value)):
-      continue
-    # In a call only what the statement bound (the module's and enclosing
-    # names are merged in for it), through the call's own rules (P80).
-    if scope.kind == "function":
-      if name not in before or before[name] is not value:
-        scope.set(name, value)
-    elif name in scope.vars or scope.parent is None:
-      scope.vars[name] = value
+  outer = next(const for const in code.co_consts if isinstance(const, _glpython_types.CodeType))
+  part = next(const for const in outer.co_consts if isinstance(const, _glpython_types.CodeType))
+  return _glpython_requalify(part, qualname)
+
+# Runs `statements` and then evaluates `value` (an expression node, or None)
+# by real Python in `scope`; returns the value. `extra` gives names only the
+# part sees (the subject of a match); with `out`, the part's variables at its
+# end go there too.
+def _glpython_run_part(statements, scope, value=None, extra=None, out=None):
+  if scope.kind != "function":
+    namespace = scope.vars
+    added = [name for name in (extra or {}) if name not in namespace]
+    namespace.update(extra or {})
+    try:
+      if value is not None and not statements:
+        return eval(compile(ast.fix_missing_locations(ast.Expression(body=value)), "<glpython>", "eval"), namespace)
+      exec(compile(ast.fix_missing_locations(ast.Module(body=list(statements), type_ignores=[])), "<glpython>", "exec"), namespace)
+      if value is not None:
+        return eval(compile(ast.fix_missing_locations(ast.Expression(body=value)), "<glpython>", "eval"), namespace)
+      return None
+    finally:
+      if out is not None:
+        out.update(namespace)
+      for name in added:
+        namespace.pop(name, None)
+  module_vars = scope.module_scope.vars
+  cells = {}
+  for name, held in scope.vars.items():
+    if isinstance(held, _GlpythonCell):
+      cells[name] = held
+  for name, cell in scope.free.items():
+    cells.setdefault(name, cell)
+  declared_globals = sorted(scope.declared_globals)
+  plain = sorted(name for name, held in scope.vars.items() if not isinstance(held, _GlpythonCell) and name not in scope.declared_globals)
+  extra = dict(extra or {})
+  params = plain + sorted(name for name in extra if name not in scope.vars)
+  unbound = sorted(scope.local_names - set(params) - set(cells) - scope.declared_globals)
+  cell_names = sorted(cells)
+  key = (tuple(cell_names), tuple(params), tuple(unbound), tuple(declared_globals), scope.qualname, id(value))
+  anchor = statements[0] if statements else value
+  cache = anchor.__dict__.setdefault("_glpython_parts", {})
+  code = cache.get(key)
+  if code is None:
+    code = cache[key] = _glpython_part_code(statements, value, cell_names, params, unbound, declared_globals, scope.qualname)
+  function = _glpython_types.FunctionType(code, module_vars, code.co_name, None, tuple(cells[name].real for name in code.co_freevars))
+  arguments = [extra[name] if name in extra else scope.vars[name] for name in params]
+  before_cells = {name: cell.value for name, cell in cells.items()}
+  before_globals = dict(module_vars)
+  final = {}
+  try:
+    return function(*arguments, _glpython_out=final)
+  finally:
+    # What it bound or deleted of the call's own variables...
+    for name in plain + unbound:
+      if name in final:
+        if scope.vars.get(name, _GLPYTHON_EMPTY) is not final[name]:
+          scope.vars[name] = final[name]
+      else:
+        scope.vars.pop(name, None)
+    if out is not None:
+      out.update(final)
+    # ... and which other frames' variables it changed, for their boxes.
+    for name, cell in cells.items():
+      if cell.value is not before_cells[name] and cell.owner_scope is not scope and cell.owner_frame_id in _glpython_frame_scopes:
+        _glpython_dirty_frames[cell.owner_frame_id] = cell.owner_scope
+    _glpython_note_global_changes(before_globals)
+
+# A step that changed module variables from inside a call (a `global` in a
+# part, a method of a class that assigns one) brings them to the globals.
+def _glpython_note_global_changes(before):
+  module_vars = _glpython_module_scope.vars
+  if len(before) != len(module_vars) or any(before.get(name, _GLPYTHON_EMPTY) is not value for name, value in module_vars.items()):
+    _glpython_dirty_frames[0] = _glpython_module_scope
+
+def _glpython_fallback_eval(node, scope):
+  return _glpython_run_part((), scope, node)
+
+def _glpython_fallback_exec(node, scope):
+  _glpython_run_part((node,), scope)
 
 def _glpython_summary_for_node(node):
   return getattr(node, "_glpython_summary", type(node).__name__)
@@ -1083,9 +1278,19 @@ def _eval_joinedstr(node, scope):
   _glpython_record(node, "eval", _glpython_node_source(node), _glpython_safe_repr(value), _glpython_current_func())
   return value
 
+# A replacement field ("{x!r:>10.2f}") as Python formats it (P81): its
+# conversion, then format() with its spec, whose own fields come first.
+_GLPYTHON_CONVERSIONS = {115: str, 114: repr, 97: ascii}
+
 def _eval_formattedvalue(node, scope):
   value = _glpython_eval(node.value, scope)
-  return format(value, "") if node.format_spec is None else value
+  conversion = _GLPYTHON_CONVERSIONS.get(node.conversion)
+  if conversion is not None:
+    value = conversion(value)
+  spec = ""
+  if node.format_spec is not None:
+    spec = "".join(str(part.value) if isinstance(part, ast.Constant) else _glpython_eval(part, scope) for part in node.format_spec.values)
+  return format(value, spec)
 
 def _eval_starred(node, scope):
   return _glpython_eval(node.value, scope)
@@ -1096,11 +1301,11 @@ def _eval_starred(node, scope):
 # falling back to real Python - this is what lets steps inside student
 # functions show up in the trace with correct locals per call.
 # ---------------------------------------------------------------------------
-# A function with the same parameters as `node` (defaults and annotations
-# left out) and an empty body. Calling it with a call's arguments raises
+# A function with the same parameters as `node` (with the values of its
+# defaults, annotations left out). Calling it with a call's arguments raises
 # exactly the TypeError Python would for a wrong number or name of arguments,
 # with Python's own message, before the call is traced.
-def _glpython_argument_stub(node, qualname):
+def _glpython_argument_stub(node, qualname, defaults):
   arguments = ast.arguments(
     posonlyargs=[ast.arg(arg=a.arg) for a in node.args.posonlyargs],
     args=[ast.arg(arg=a.arg) for a in node.args.args],
@@ -1110,10 +1315,14 @@ def _glpython_argument_stub(node, qualname):
     kwarg=node.args.kwarg and ast.arg(arg=node.args.kwarg.arg),
     defaults=[ast.Constant(value=None) for _ in node.args.defaults],
   )
-  stub_def = ast.FunctionDef(name="_glpython_stub", args=arguments, body=[ast.Pass()], decorator_list=[], returns=None, type_params=[])
+  # It returns the parameters as the call binds them (P81): defaults,
+  # positional-only and keyword-only ones as Python does.
+  stub_def = ast.FunctionDef(name="_glpython_stub", args=arguments, body=[ast.Return(value=ast.Call(func=ast.Name(id="locals", ctx=ast.Load()), args=[], keywords=[]))], decorator_list=[], returns=None, type_params=[])
   namespace = {}
   exec(compile(ast.fix_missing_locations(ast.Module(body=[stub_def], type_ignores=[])), "<glpython>", "exec"), namespace)
   stub = namespace["_glpython_stub"]
+  stub.__defaults__ = defaults[0] or None
+  stub.__kwdefaults__ = defaults[1] or None
   stub.__name__ = qualname.rsplit(".", 1)[-1]
   stub.__qualname__ = qualname
   return stub
@@ -1121,11 +1330,11 @@ def _glpython_argument_stub(node, qualname):
 # A box's header: each parameter's value at the call ("def f(n=3):").
 def _glpython_param_annotations(def_node, call_vars):
   arguments = def_node.args
-  positional_names = [a.arg for a in arguments.args]
+  positional_names = [a.arg for a in arguments.posonlyargs + arguments.args]
   defaults = arguments.defaults
   param_annotations = []
   default_nodes = dict(zip(positional_names[len(positional_names) - len(defaults):], defaults)) if defaults else {}
-  for arg_node in arguments.args:
+  for arg_node in arguments.posonlyargs + arguments.args:
     if arg_node.arg in call_vars:
       arg_id = getattr(arg_node, "_glpython_id", None)
       if arg_id is not None:
@@ -1169,7 +1378,7 @@ def _glpython_one_step_frame(function, scope, entry_vars, site, state):
   finally:
     _glpython_muted = muted
   return {
-    "func": function.__name__,
+    "func": function._glpython_name,
     "funcDefNodeId": getattr(function.node, "_glpython_id", None),
     "funcDefPath": function.def_path,
     "paramAnnotations": params,
@@ -1185,18 +1394,68 @@ def _glpython_one_step_frame(function, scope, entry_vars, site, state):
     "endCol": end_col if end_col is not None else 0,
   }
 
+# Evaluates in one step (P81): what the visualizer runs at a "def" (its
+# defaults and decorators) records nothing, as a function evaluated in one
+# step doesn't; a call in it opens no box. An error in a call made there is
+# the `site`'s (the decorator's line).
+def _glpython_in_one_step(evaluate, site=None):
+  global _glpython_muted
+  _glpython_muted += 1
+  try:
+    return evaluate()
+  except BaseException as error:
+    if not isinstance(error, _GLPYTHON_CONTROL_FLOW):
+      error.__dict__.pop("_glpython_inner_site", None)
+      error.__dict__.pop("_glpython_inner_frames", None)
+      if site is not None:
+        error._glpython_site = (site, _glpython_current_path, _glpython_frame_stack[:], _glpython_current_func_stack[-1])
+    raise
+  finally:
+    _glpython_muted -= 1
+
+# A function's defaults, evaluated where its "def" (or lambda) runs.
+def _glpython_eval_defaults(arguments, scope):
+  def evaluate():
+    positional = tuple(_glpython_eval(default, scope) for default in arguments.defaults)
+    keyword = {arg.arg: _glpython_eval(default, scope) for arg, default in zip(arguments.kwonlyargs, arguments.kw_defaults) if default is not None}
+    return positional, keyword
+  if not arguments.defaults and not any(default is not None for default in arguments.kw_defaults):
+    return (), {}
+  return _glpython_in_one_step(evaluate)
+
+# Whether a "def" makes a generator function: a yield in its own body.
+def _glpython_is_generator(node):
+  stack = list(node.body)
+  while stack:
+    child = stack.pop()
+    if isinstance(child, (ast.Yield, ast.YieldFrom)):
+      return True
+    if isinstance(child, _GLPYTHON_SCOPE_NODES + (ast.ClassDef,)):
+      continue
+    stack.extend(ast.iter_child_nodes(child))
+  return False
+
 class _GlpythonFunction:
-  def __init__(self, node, closure_scope, name=None, cells=None, info=None):
+  # What the visualizer keeps in slots, out of the function's __dict__,
+  # which functools.wraps copies to its wrapper (P81). Its __name__ and
+  # __qualname__ are the program's (a decorator may set them); the box
+  # names the "def" it runs.
+  __slots__ = ("node", "closure_scope", "defaults", "_glpython_scope_info", "cells", "_glpython_name", "_glpython_qualname", "_glpython_stub", "def_path", "__dict__")
+
+  def __init__(self, node, closure_scope, name=None, cells=None, info=None, defaults=None):
     self.node = node
     self.closure_scope = closure_scope
+    # Its defaults' values, taken when the "def" ran, as in Python (P81):
+    # (positional ones, {keyword-only name: value}).
+    self.defaults = defaults if defaults is not None else _glpython_eval_defaults(node.args, closure_scope)
     # Its closure (P80): the cells of the enclosing calls' variables it uses.
     self._glpython_scope_info = info or _glpython_scope_info(node)
     self.cells = cells if cells is not None else {free: closure_scope.cell_for(free) for free in self._glpython_scope_info.free_names}
-    self.__name__ = name or node.name
+    self._glpython_name = self.__name__ = name or node.name
     # As Python names it in its messages: "outer.<locals>.inner" for a
     # function defined inside another one.
     outer = _glpython_current_func_stack[-1] if _glpython_current_func_stack else "<module>"
-    self.__qualname__ = self.__name__ if outer == "<module>" else f"{outer}.<locals>.{self.__name__}"
+    self._glpython_qualname = self.__qualname__ = self.__name__ if outer == "<module>" else f"{outer}.<locals>.{self.__name__}"
     self._glpython_stub = None
     # The file this "def" itself lives in, so a call-enter step recorded at
     # the *call site* (possibly in a different file, e.g. calling into an
@@ -1224,39 +1483,22 @@ class _GlpythonFunction:
       raise RecursionError("maximum interpreted recursion depth exceeded")
     try:
       if self._glpython_stub is None:
-        self._glpython_stub = _glpython_argument_stub(self.node, self.__qualname__)
-      self._glpython_stub(*args, **kwargs)
+        self._glpython_stub = _glpython_argument_stub(self.node, self._glpython_qualname, self.defaults)
+      call_vars = self._glpython_stub(*args, **kwargs)
     except TypeError:
       _glpython_call_depth -= 1
       raise
     frame_id = None
     return_info = None
     try:
-      call_vars = {}
       arguments = self.node.args
-      positional_names = [a.arg for a in arguments.args]
-      for index, name in enumerate(positional_names):
-        if index < len(args):
-          call_vars[name] = args[index]
-      defaults = arguments.defaults
-      if defaults:
-        default_offset = len(positional_names) - len(defaults)
-        for index, default_node in enumerate(defaults):
-          name = positional_names[default_offset + index]
-          if name not in call_vars:
-            call_vars[name] = _glpython_eval(default_node, self.closure_scope)
-      for name, value in kwargs.items():
-        call_vars[name] = value
-      if arguments.vararg:
-        call_vars[arguments.vararg.arg] = args[len(positional_names):]
-      if arguments.kwarg:
-        call_vars[arguments.kwarg.arg] = {k: v for k, v in kwargs.items() if k not in positional_names}
+      positional_names = [a.arg for a in arguments.posonlyargs + arguments.args]
       # A call in one step, or inside one, keeps its parameters' values at
       # the call for the frames of an error (_glpython_one_step_frame).
       entry_vars = dict(call_vars) if (one_step or _glpython_muted) else None
       stdout_start = _glpython_stdout_len
-      scope = _glpython_make_function_scope(dict(call_vars), self._glpython_scope_info, self.cells, self.__name__)
-      _glpython_current_func_stack.append(self.__name__)
+      scope = _glpython_make_function_scope(dict(call_vars), self._glpython_scope_info, self.cells, self._glpython_name, self._glpython_qualname)
+      _glpython_current_func_stack.append(self._glpython_name)
       if call_node is not None:
         _glpython_frame_id_counter += 1
         frame_id = _glpython_frame_id_counter
@@ -1411,9 +1653,19 @@ def _eval_call(node, scope, suppress_none_result=False):
 
 def _eval_lambda(node, scope):
   info = _glpython_scope_info(node)
-  return _GlpythonFunction(ast.FunctionDef(name="<lambda>", args=node.args, body=[ast.copy_location(ast.Return(value=node.body), node.body)], decorator_list=[], returns=None, type_comment=None, lineno=node.lineno, col_offset=node.col_offset, end_lineno=node.end_lineno, end_col_offset=node.end_col_offset), scope, info=info)
+  return _GlpythonFunction(ast.FunctionDef(name="<lambda>", args=node.args, body=[ast.copy_location(ast.Return(value=node.body), node.body)], decorator_list=[], returns=None, type_comment=None, lineno=node.lineno, col_offset=node.col_offset, end_lineno=node.end_lineno, end_col_offset=node.end_col_offset), scope, info=info, defaults=_glpython_eval_defaults(node.args, scope))
+
+# "n := len(xs)" (P81): its value, assigned where the name lives (the
+# call's variable, a global or a cell); the step shows the value in its
+# place and the variable.
+def _eval_namedexpr(node, scope):
+  value = _glpython_eval(node.value, scope)
+  scope.set(node.target.id, value)
+  _glpython_record(node, "eval", f"{node.target.id} := {_glpython_safe_repr(value, 40)}", _glpython_safe_repr(value), _glpython_current_func(), _glpython_snapshot_locals(scope))
+  return value
 
 _EXPR_HANDLERS = {
+  ast.NamedExpr: _eval_namedexpr,
   ast.Constant: _eval_constant,
   ast.Name: _eval_name,
   ast.BinOp: _eval_binop,
@@ -1644,7 +1896,19 @@ def _exec_return(node, scope):
   raise _GlpythonReturn(value, info)
 
 def _exec_functiondef(node, scope):
-  scope.set(node.name, _GlpythonFunction(node, scope))
+  if _glpython_is_generator(node):
+    # A generator function real Python runs (P81), in one step at its
+    # calls like a function evaluated in one step: it defines it here,
+    # with its decorators, sharing the call's cells.
+    _glpython_fallback_exec(node, scope)
+  else:
+    # As Python: the decorators' expressions, then the defaults, then the
+    # function, which the decorators get from the innermost out (P81).
+    decorators = [_glpython_in_one_step(lambda decorator=decorator: _glpython_eval(decorator, scope)) for decorator in node.decorator_list]
+    function = _GlpythonFunction(node, scope, defaults=_glpython_eval_defaults(node.args, scope))
+    for decorator_node, decorator in reversed(list(zip(node.decorator_list, decorators))):
+      function = _glpython_in_one_step(lambda decorator=decorator, function=function: decorator(function), decorator_node)
+    scope.set(node.name, function)
   # Attach a locals snapshot so the defining frame's vars panel picks up the
   # newly-bound function name right away, instead of waiting for some later,
   # unrelated statement in that same frame to happen to snapshot locals.
@@ -1699,9 +1963,78 @@ def _exec_try(node, scope):
     if node.finalbody:
       _glpython_exec_stmts(node.finalbody, scope)
 
+# "with" (P81): real Python enters and leaves the context managers (their
+# __enter__ and __exit__, as the statement calls them), the visualizer steps
+# through the body, so a return, break or continue in it works.
 def _exec_with(node, scope):
-  _glpython_fallback_exec(node, scope)
-  _glpython_record(node, "exec", _glpython_node_source(node), None, _glpython_current_func())
+  _glpython_with_items(node, 0, scope)
+
+def _glpython_with_items(node, index, scope):
+  if index == len(node.items):
+    _glpython_exec_stmts(node.body, scope)
+    return
+  item = node.items[index]
+  manager = _glpython_eval(item.context_expr, scope)
+  kind = type(manager)
+  try:
+    enter = kind.__enter__
+    exit_ = kind.__exit__
+  except AttributeError:
+    raise TypeError(f"'{kind.__name__}' object does not support the context manager protocol") from None
+  value = enter(manager)
+  try:
+    if item.optional_vars is not None:
+      _glpython_assign_target(item.optional_vars, value, scope)
+    _glpython_with_items(node, index + 1, scope)
+  except _GLPYTHON_CONTROL_FLOW:
+    exit_(manager, None, None, None)
+    raise
+  except BaseException as error:
+    if not exit_(manager, type(error), error, error.__traceback__):
+      raise
+  else:
+    exit_(manager, None, None, None)
+
+# "match" (P81): real Python tests each case's pattern against the subject
+# and binds its names (in the call's scope, _glpython_run_part); the
+# visualizer evaluates the subject and the guards and steps through the
+# chosen body, so a return, break or continue in it works. Each case tried
+# is a step at its pattern.
+_GLPYTHON_SUBJECT = "_glpython_subject"
+_GLPYTHON_MATCHED = "_glpython_matched"
+
+def _exec_match(node, scope):
+  subject = _glpython_eval(node.subject, scope)
+  for case in node.cases:
+    test = getattr(case, "_glpython_test", None)
+    if test is None:
+      # match _glpython_subject:
+      #   case <pattern>:
+      #     _glpython_matched = True
+      flag = ast.Assign(targets=[ast.Name(id=_GLPYTHON_MATCHED, ctx=ast.Store())], value=ast.Constant(value=True))
+      test = ast.Match(subject=ast.Name(id=_GLPYTHON_SUBJECT, ctx=ast.Load()), cases=[ast.match_case(pattern=case.pattern, guard=None, body=[flag])])
+      ast.copy_location(test, case.pattern)
+      ast.copy_location(test.subject, case.pattern)
+      ast.copy_location(flag, case.pattern)
+      ast.copy_location(flag.targets[0], case.pattern)
+      ast.copy_location(flag.value, case.pattern)
+      case._glpython_test = test
+    found = {}
+    try:
+      _glpython_run_part((test,), scope, extra={_GLPYTHON_SUBJECT: subject, _GLPYTHON_MATCHED: False}, out=found)
+    except BaseException as error:
+      # A pattern that fails ("case A(1)" for a class without
+      # __match_args__) fails at its case.
+      if "_glpython_site" not in error.__dict__ and not isinstance(error, _GLPYTHON_CONTROL_FLOW):
+        error._glpython_site = (case.pattern, _glpython_current_path, _glpython_frame_stack[:], _glpython_current_func_stack[-1])
+      raise
+    matched = found.get(_GLPYTHON_MATCHED, False)
+    if matched and case.guard is not None:
+      matched = bool(_glpython_eval(case.guard, scope))
+    _glpython_record(case.pattern, "branch", f"case {_glpython_node_source(case.pattern)}", "true" if matched else "false", _glpython_current_func(), _glpython_snapshot_locals(scope))
+    if matched:
+      _glpython_exec_stmts(case.body, scope)
+      return
 
 # `global` and `nonlocal` only declare: the call's scope knows its global
 # names and cells from the start (_glpython_make_function_scope).
@@ -1732,6 +2065,7 @@ _STMT_HANDLERS = {
   ast.Raise: _exec_raise,
   ast.Try: _exec_try,
   ast.With: _exec_with,
+  ast.Match: _exec_match,
   ast.Global: _exec_global,
   ast.Nonlocal: _exec_global,
   ast.Delete: _exec_delete,
@@ -2132,7 +2466,8 @@ def _glpython_fill_scope_from_repl(scope, trees, main_path, values):
       value = sys.modules["__main__"]
     elif isinstance(value, _glpython_types.FunctionType):
       found = defs.get((value.__code__.co_filename, value.__name__, value.__code__.co_firstlineno))
-      if found is not None:
+      # A generator function stays real Python, as when it is traced (P81).
+      if found is not None and not _glpython_is_generator(found[1]):
         # _GlpythonFunction takes the file its "def" lives in from here.
         _glpython_current_path = found[0]
         # A closure of the session (P80) keeps its cells' values, which
@@ -2152,7 +2487,13 @@ def _glpython_fill_scope_from_repl(scope, trees, main_path, values):
               contents = real_cell.cell_contents
             cells[free] = _GlpythonCell(free, owner, contents)
         info = _glpython_info_from_code(found[1], code) if code.co_freevars or code.co_cellvars else None
-        value = _GlpythonFunction(found[1], scope, cells=cells, info=info)
+        # Its defaults as the session has them (a mutable one as it was
+        # left), copied like the other values.
+        try:
+          defaults = copy.deepcopy((value.__defaults__ or (), value.__kwdefaults__ or {}))
+        except Exception:
+          defaults = (value.__defaults__ or (), value.__kwdefaults__ or {})
+        value = _GlpythonFunction(found[1], scope, cells=cells, info=info, defaults=defaults)
     else:
       try:
         value = copy.deepcopy(value)
@@ -2225,6 +2566,11 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
   _glpython_own_files.clear()
   _glpython_own_files.update(["<glpython>", _GLPYTHON_REPL_PATH, *("/" + path for path in sources if path != _GLPYTHON_REPL_PATH)])
   _glpython_functions.clear()
+  _glpython_function_values.clear()
+  _glpython_function_ids.clear()
+  _glpython_cell_ids.clear()
+  _glpython_cells_shown.clear()
+  _glpython_pending_functions.clear()
   _glpython_defining_file = "/" + main_path
 
   if "/" not in sys.path:
@@ -2236,10 +2582,19 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
   trees = {}
   source_lines = {}
   counter = [0]
+  main_error = None
   for path, source in sources.items():
     source_lines[path] = source.splitlines()
     try:
       tree = ast.parse(source, filename=path)
+      if path == main_path:
+        # What Python's compiler refuses beyond the parser ("break" outside
+        # a loop, a wildcard case before others, P81): Python doesn't run
+        # the file, so the visualizer doesn't either.
+        try:
+          compile(tree, path, "exec", dont_inherit=True)
+        except SyntaxError as error:
+          main_error = error
       _glpython_preprocess(tree, source, counter)
       trees[path] = tree
       ast_by_file[path] = _glpython_ast_to_dict(tree)
@@ -2248,6 +2603,8 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
         step_functions = _glpython_step_functions(tree, source)
     except Exception as parse_error:
       ast_by_file[path] = {"error": _glpython_safe_repr(parse_error, 300)}
+      if path == main_path and isinstance(parse_error, SyntaxError):
+        main_error = parse_error
 
   import gturtle
   _glpython_graphics_commands = gturtle.commands
@@ -2292,6 +2649,8 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
     _glpython_current_path = main_path
     main_tree = trees.get(main_path)
     try:
+      if main_error is not None:
+        raise main_error
       if main_tree is None:
         raise SyntaxError(f"could not parse {main_path}")
       if report_value and len(main_tree.body) == 1 and isinstance(main_tree.body[0], ast.Expr):
@@ -2335,5 +2694,6 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
     "trees": _glpython_trees,
     "globals": session_globals,
     "functions": _glpython_functions,
+    "functionValues": _glpython_function_values,
     "stepFunctions": step_functions,
   })

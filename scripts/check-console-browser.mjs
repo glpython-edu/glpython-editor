@@ -1989,8 +1989,8 @@ try {
   })
   await testCase('p62-imported-functions', async () => {
     // P62/P63: a function imported from a library or the standard library reads
-    // «Funktion» like the file's own, in the footer and in a call box's rows
-    // (no file name there); the footer's box shows what it does - the
+    // as its name like the file's own (P81), in the footer and in a call box's
+    // rows (no file name there); the footer's box shows what it does - the
     // signature, the docstring without its examples, where it comes from - not
     // its body; the file's own function shows its whole definition.
     {
@@ -2007,10 +2007,10 @@ try {
         const boxRow = frame.locator('.frame-box .locals-row[data-name="test"]')
         const filled = async () => await boxRow.count() > 0 && await boxRow.locator('.locals-value-pending').count() === 0
         for (let index = 0; index < 20 && !await filled(); index += 1) await frame.getByRole('button', { name: 'Nächster Schritt' }).click()
-        assert.equal((await boxRow.innerText()).replace(/\s+/g, ' ').trim(), 'test Funktion', 'a call box\'s row: no file name')
+        assert.equal((await boxRow.innerText()).replace(/\s+/g, ' ').trim(), 'test ist_liste', 'a call box\'s row: no file name')
         await frame.getByRole('button', { name: 'Letzter Schritt' }).click()
         const entries = await frame.locator('.visualizer-globals-list .locals-row').evaluateAll((rows) => rows.map((row) => row.innerText.replace(/\s+/g, ' ').trim()))
-        assert.deepEqual(entries, ['ist_liste Funktion', 'sqrt Funktion', 'auswerten Funktion'], 'the entries: no file name')
+        assert.deepEqual(entries, ['ist_liste ist_liste', 'sqrt sqrt', 'auswerten auswerten'], 'the entries: no file name')
         const liste = (await (await peekOf(frame, 'ist_liste')).innerText()).replace(/\n+/g, '\n').trim()
         assert.equal(liste, 'ist_liste(x)\nGibt True zurück, wenn x eine Liste ist.\naus parser.py', 'ist_liste: signature, docstring, origin')
         const sqrt = (await (await peekOf(frame, 'sqrt')).innerText()).replace(/\n+/g, '\n').trim()
@@ -2921,6 +2921,129 @@ try {
       console.error(`${label}: ${error.message}`)
     }
     await page.close()
+  })
+  await testCase('p81-function-values', async () => {
+    // P81: a function value reads as its name wherever a value is shown,
+    // and its name opens a box (hover, tap) that tells which function it
+    // is: where it was defined and what it keeps, with the values at the
+    // step. And a global written in a call is visible while the call's box
+    // is still there, and the call's box gets no row for it (P81 item 9).
+    const label = 'function values: names and their box'
+    const closure = "def outer_function(x):\n    def inner_function(y):\n        return x + y\n    return inner_function\n\nclosure = outer_function(10)\nprint(closure(5))\nprint(closure(20))\n"
+    const counter = 'def make_counter():\n    count = 0\n    def inc():\n        nonlocal count\n        count = count + 1\n        return count\n    return inc\n\na = make_counter()\nb = make_counter()\nprint(a(), a(), a(), b())\n'
+    const functionBox = (frame) => frame.locator('#glp-function-peek')
+    // (Not in the copy of a box that closes, which fades out.)
+    const names = (frame) => frame.locator('.visualizer-view > .visualizer-canvas [data-function-peek]:not(.visualizer-closing-boxes [data-function-peek])')
+    const next = (frame) => frame.getByRole('button', { name: 'Nächster Schritt' })
+    const first = async (frame) => { const button = frame.getByRole('button', { name: 'Erster Schritt' }); if (await button.isEnabled()) await button.click() }
+    {
+      const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900')
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const frame = page.frameLocator('#embed')
+      try {
+        // The closure: «inner_function» in place of its repr, in every view.
+        await visualize(page, frame, closure)
+        for (const view of ['Kasten', 'Ersetzung', 'Baum', 'Kasten mit Bäumen']) {
+          await showView(frame, view)
+          await first(frame)
+          let named = false
+          for (let more = true; more; more = await next(frame).isEnabled() && (await next(frame).click(), true)) {
+            const text = await frame.locator('.visualizer-frame').innerText()
+            assert.ok(!text.includes('<function'), `${view}: no repr of a function (${text})`)
+            named ||= /closure = inner_function/.test(text.replace(/\s+/g, ' '))
+          }
+          assert.ok(named, `${view}: closure = inner_function`)
+        }
+        await showView(frame, 'Kasten')
+        await last(frame)
+        assert.equal(await frame.locator('.visualizer-globals .locals-row[data-name="closure"] .locals-value').innerText(), 'inner_function', 'the footer: the name')
+        const name = names(frame).filter({ hasText: 'inner_function' }).first()
+        await name.hover()
+        await functionBox(frame).waitFor({ timeout: 5000 })
+        assert.equal(await functionBox(frame).innerText(), 'Funktion inner_function, definiert in outer_function. Merkt sich: x = 10.', 'hovering over inner_function')
+        await page.mouse.move(0, 0)
+        await functionBox(frame).waitFor({ state: 'detached', timeout: 5000 })
+
+        // The nonlocal counter: a's and b's inc keep their own count, and
+        // their boxes follow it.
+        await visualize(page, frame, counter)
+        await showView(frame, 'Kasten')
+        await first(frame)
+        const seen = []
+        for (let more = true; more; more = await next(frame).isEnabled() && (await next(frame).click(), true)) {
+          const shown = []
+          for (const element of await names(frame).filter({ hasText: /^inc$/ }).all()) {
+            await element.hover({ timeout: 5000 })
+            await functionBox(frame).waitFor({ timeout: 5000 })
+            shown.push(await functionBox(frame).innerText())
+            await page.mouse.move(0, 0)
+            await functionBox(frame).waitFor({ state: 'detached', timeout: 5000 })
+          }
+          if (shown.length && seen.at(-1) !== shown.join(' | ')) seen.push(shown.join(' | '))
+        }
+        const box = (count) => `Funktion inc, definiert in make_counter. Merkt sich: count = ${count}.`
+        assert.deepEqual(seen, [box(0), `${box(0)} | ${box(0)}`, `${box(1)} | ${box(0)}`, `${box(2)} | ${box(0)}`, `${box(3)} | ${box(0)}`, `${box(3)} | ${box(1)}`], 'count follows, for a and for b')
+
+        // A global written in a call: the call's box is still there.
+        await visualize(page, frame, 'n = 0\ndef counter():\n    global n\n    n = n + 1\n    print(n)\n\ncounter()\ncounter()\ncounter()\n')
+        await showView(frame, 'Kasten')
+        await first(frame)
+        const changes = []
+        let previous = null
+        for (let more = true; more; more = await next(frame).isEnabled() && (await next(frame).click(), true)) {
+          const value = await frame.locator('.visualizer-globals .locals-row[data-name="n"] .locals-value').innerText().catch(() => null)
+          assert.equal(await frame.locator('.visualizer-view .frame-box[data-frame-id]:not([data-frame-id="0"]) .locals-row[data-name="n"]').count(), 0, `no row n in counter's box (${await frame.locator('.visualizer-step-count').innerText()})`)
+          if (value !== previous && value !== '…' && previous !== null && previous !== '…') changes.push(await frame.locator('.visualizer-view .frame-box[data-frame-id]:not([data-frame-id="0"])').count())
+          previous = value
+        }
+        assert.deepEqual(changes, [1, 1, 1], 'n changes while counter\'s box is shown')
+        console.log(`${label}: ok`)
+      } catch (error) {
+        failed += 1
+        console.error(`${label}: ${error.message}`)
+      }
+      await page.close()
+    }
+    // On an iPad: a tap opens it, another tap or a tap elsewhere closes it.
+    {
+      const tapLabel = 'function values: tapping'
+      const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900', 760, origin, { viewport: { width: 820, height: 1180 }, hasTouch: true, isMobile: true })
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const frame = page.frameLocator('#embed')
+      try {
+        await visualize(page, frame, closure)
+        await showView(frame, 'Kasten')
+        await last(frame)
+        const name = names(frame).filter({ hasText: 'inner_function' }).first()
+        // The second tap where the open box doesn't cover the name (it
+        // starts at the point tapped).
+        const uncovered = () => name.evaluate((element) => {
+          const rect = element.getBoundingClientRect()
+          for (const fy of [0.15, 0.85, 0.5]) for (const fx of [0.1, 0.5, 0.9]) {
+            const x = rect.left + rect.width * fx
+            const y = rect.top + rect.height * fy
+            if (element.contains(document.elementFromPoint(x, y))) return { x: x - rect.left, y: y - rect.top }
+          }
+          return null
+        })
+        await name.tap()
+        await functionBox(frame).waitFor({ timeout: 5000 })
+        assert.equal(await functionBox(frame).innerText(), 'Funktion inner_function, definiert in outer_function. Merkt sich: x = 10.', 'tapped')
+        const position = await uncovered()
+        assert.ok(position, 'the name not covered whole')
+        await name.tap({ position })
+        await functionBox(frame).waitFor({ state: 'detached', timeout: 5000 })
+        await name.tap()
+        await functionBox(frame).waitFor({ timeout: 5000 })
+        await frame.locator('.visualizer-bar').tap({ position: { x: 5, y: 5 } })
+        await functionBox(frame).waitFor({ state: 'detached', timeout: 5000 })
+        console.log(`${tapLabel}: ok`)
+      } catch (error) {
+        failed += 1
+        console.error(`${tapLabel}: ${error.message}`)
+      }
+      await page.close()
+    }
   })
   await testCase('p74b-output-leading-spaces', async () => {
     // P74 B (P59.2): a Run's output keeps its first line's leading spaces,
