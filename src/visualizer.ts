@@ -30,6 +30,8 @@ export type OneStepFrame = {
   // text], and its loop variables' annotations.
   substitutions?: Array<[number, string]>
   annotations?: Array<[number, string]>
+  // Its enclosing variables (P80), as the call-enter step's.
+  enclosing?: Record<string, string>
   path: string
   nodeId: number
   line: number
@@ -57,6 +59,14 @@ export type TraceStep = {
   // e.g. a bare `pass` or an assignment target already covered by locals).
   valueText: string | null
   locals: Record<string, string>
+  // Only on a call-enter step (P80): the enclosing functions' variables
+  // the called function uses, each with the function it belongs to. Their
+  // entries in `locals` follow the call's own.
+  enclosing?: Record<string, string>
+  // Other frames' variables this step changed (P80: a global assigned in a
+  // function, an enclosing call's variable in an inner function), by frame
+  // id (0 = the module).
+  frameLocals?: Record<string, Record<string, string>>
   // The abbreviated texts among this step's values ("[1, 2, 3, 4, 5, …, 100]"),
   // each with its full value's index in TraceResult.values.
   fullValues?: Record<string, number>
@@ -957,10 +967,20 @@ export function buildLocalsUpTo(trace: TraceStep[], uptoStep: number, frameId = 
   let locals: Record<string, string> = {}
   for (const step of trace) {
     if (step.step > uptoStep) break
-    if (step.frameId !== frameId) continue
+    if (step.frameId !== frameId) {
+      const changed = step.frameLocals?.[frameId]
+      if (changed) locals = changed
+      continue
+    }
     if (Object.keys(step.locals).length > 0) locals = step.locals
   }
   return locals
+}
+
+// The enclosing variables a call box lists after its own (P80), from its
+// call-enter step: {name: the function it belongs to}.
+export function enclosingVariables(trace: TraceStep[], frameId: number): Record<string, string> {
+  return trace.find((step) => step.kind === 'call-enter' && step.frameId === frameId)?.enclosing ?? {}
 }
 
 // Whether the module frame has a variable at any step: only then does the
@@ -1237,6 +1257,7 @@ export function oneStepFrameTrace(errorStep: TraceStep): TraceStep[] | null {
       label: `def ${frame.func}(...)`,
       nodeId: anchor.nodeId,
       locals: frame.locals,
+      enclosing: frame.enclosing,
       frameId: ONE_STEP_FIRST_FRAME_ID + index,
       parentFrameId: index === 0 ? 0 : ONE_STEP_FIRST_FRAME_ID + index - 1,
       funcDefNodeId: frame.funcDefNodeId,

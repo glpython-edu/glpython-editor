@@ -255,47 +255,226 @@ def _glpython_note_tree(shown, value):
   _glpython_pending_trees[shown] = index
 
 # ---------------------------------------------------------------------------
-# Scopes: a simple chain of dict-based frames. Each function call / class body
-# pushes a new frame; module-level code uses the bottom-most frame. Name
-# resolution walks outward like real Python's LEGB rule (simplified: no
-# distinct "enclosing" vs "global" special-casing beyond walking the chain).
+# Scopes, as CPython has them (P80). The module's variables are a dict; a
+# function call's are a dict too, except those an inner function uses: each
+# of these lives in a cell (_GlpythonCell), made by the call, kept by every
+# inner function defined in it (its closure) and shared by all their calls,
+# after the call has returned too. A name is looked up in Python's order:
+# the call's own variables, the cells of the enclosing calls, the module,
+# the built-ins. `global` names go to the module, `nonlocal` ones to the
+# cell. Which names are which comes from CPython's compiler
+# (_glpython_scope_info).
 # ---------------------------------------------------------------------------
+_GLPYTHON_EMPTY = object()
+
+class _GlpythonCell:
+  # A variable of a call that an inner function uses: its value, the name,
+  # the function it belongs to («aus outer_function») and that call's frame
+  # and scope (whose box shows it while it is open). An object of its own,
+  # so a later view can draw it.
+  __slots__ = ("value", "name", "owner", "owner_frame_id", "owner_scope")
+
+  def __init__(self, name, owner, value=_GLPYTHON_EMPTY):
+    self.value = value
+    self.name = name
+    self.owner = owner
+    self.owner_frame_id = None
+    self.owner_scope = None
+
+  def __repr__(self):
+    return f"<cell {self.name} of {self.owner}>"
+
+# Frames whose variables a step changed from another frame (a global
+# assigned in a function, a cell assigned in an inner function): the next
+# recorded step carries their new snapshots (frameLocals).
+_glpython_dirty_frames = {}
+# The scopes of the open boxes, by frame id.
+_glpython_frame_scopes = {}
+
 class _GlpythonScope:
   def __init__(self, vars_dict, parent=None, kind="module"):
     self.vars = vars_dict
     self.parent = parent
     self.kind = kind
+    self.free = {}
+    self.declared_globals = frozenset()
+    self.local_names = frozenset()
 
   def get(self, name):
     scope = self
     while scope is not None:
+      if scope.kind == "function":
+        if name not in scope.declared_globals:
+          if name in scope.vars:
+            value = scope.vars[name]
+            if isinstance(value, _GlpythonCell):
+              if value.value is _GLPYTHON_EMPTY:
+                raise UnboundLocalError(f"cannot access local variable '{name}' where it is not associated with a value")
+              return value.value
+            return value
+          if name in scope.free:
+            value = scope.free[name].value
+            if value is _GLPYTHON_EMPTY:
+              raise NameError(f"cannot access free variable '{name}' where it is not associated with a value in enclosing scope")
+            return value
+          # A name the function assigns anywhere is local to it for the
+          # whole body (Python decides this when compiling): read before its
+          # assignment, it fails rather than falling back to a global.
+          if name in scope.local_names:
+            raise UnboundLocalError(f"cannot access local variable '{name}' where it is not associated with a value")
+        scope = scope.module_scope
+        continue
       if name in scope.vars:
         return scope.vars[name]
-      # A name the function assigns anywhere is local to it for the whole
-      # body (Python decides this when compiling): read before its
-      # assignment, it fails rather than falling back to a global.
-      if name in getattr(scope, "local_names", ()):
-        raise UnboundLocalError(f"cannot access local variable '{name}' where it is not associated with a value")
-      scope = scope.parent if scope.kind != "function" else scope.module_scope
+      scope = scope.parent
     import builtins
     if hasattr(builtins, name):
       return getattr(builtins, name)
     raise NameError(f"name '{name}' is not defined")
 
   def set(self, name, value):
+    if self.kind == "function":
+      if name in self.declared_globals:
+        self.module_scope.vars[name] = value
+        _glpython_dirty_frames[0] = self.module_scope
+        return
+      cell = self.vars.get(name)
+      if not isinstance(cell, _GlpythonCell):
+        cell = self.free.get(name)
+      if cell is not None:
+        cell.value = value
+        if cell.owner_scope is not self and cell.owner_frame_id is not None and cell.owner_frame_id in _glpython_frame_scopes:
+          _glpython_dirty_frames[cell.owner_frame_id] = cell.owner_scope
+        return
     self.vars[name] = value
 
-  def set_nonlocal_or_global(self, name, value, is_global):
-    target = self.module_scope if is_global else (self.parent or self)
-    target.vars[name] = value
+  def delete(self, name):
+    if self.kind == "function":
+      if name in self.declared_globals:
+        del self.module_scope.vars[name]
+        _glpython_dirty_frames[0] = self.module_scope
+        return
+      cell = self.vars.get(name)
+      if not isinstance(cell, _GlpythonCell):
+        cell = self.free.get(name)
+      if cell is not None:
+        cell.value = _GLPYTHON_EMPTY
+        return
+    if name in self.vars:
+      del self.vars[name]
+
+  # The cell an inner function defined here keeps for `name`.
+  def cell_for(self, name):
+    value = self.vars.get(name)
+    if isinstance(value, _GlpythonCell):
+      return value
+    if name in self.free:
+      return self.free[name]
+    return _GlpythonCell(name, "?", self.vars.get(name, _GLPYTHON_EMPTY))
+
+  # This scope's own variables and its enclosing ones, with their values
+  # (cells read, unassigned ones left out).
+  def own_items(self):
+    for name, value in self.vars.items():
+      if isinstance(value, _GlpythonCell):
+        if value.value is _GLPYTHON_EMPTY:
+          continue
+        value = value.value
+      yield name, value
+
+  def free_items(self):
+    for name, cell in self.free.items():
+      if cell.value is not _GLPYTHON_EMPTY:
+        yield name, cell.value
 
 _glpython_module_scope = None
 
-def _glpython_make_function_scope(vars_dict, local_names=()):
+# A call's scope: its parameters, a cell for each of its variables an inner
+# function uses (a parameter's in its place), the cells of the function's
+# closure.
+def _glpython_make_function_scope(vars_dict, info=None, cells=None, owner="?"):
   scope = _GlpythonScope(vars_dict, parent=None, kind="function")
   scope.module_scope = _glpython_module_scope
-  scope.local_names = local_names
+  if info is not None:
+    scope.local_names = info.local_names
+    scope.declared_globals = info.declared_globals
+    for name in info.cell_names:
+      cell = _GlpythonCell(name, owner, vars_dict.get(name, _GLPYTHON_EMPTY))
+      cell.owner_scope = scope
+      vars_dict[name] = cell
+  scope.free = dict(cells or {})
   return scope
+
+class _GlpythonScopeInfo:
+  # How Python's compiler sees a function: its local names, those of them
+  # inner functions use (cells), the enclosing ones it uses (free) and the
+  # ones it declares global.
+  __slots__ = ("local_names", "cell_names", "free_names", "declared_globals")
+
+  def __init__(self, local_names=frozenset(), cell_names=(), free_names=(), declared_globals=frozenset()):
+    self.local_names = local_names
+    self.cell_names = cell_names
+    self.free_names = free_names
+    self.declared_globals = declared_globals
+
+_GLPYTHON_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+def _glpython_declared(node, kind):
+  # The names of the function's own `global` (or `nonlocal`) statements,
+  # not those of the functions inside it.
+  names = set()
+  stack = list(node.body) if isinstance(node.body, list) else [node.body]
+  while stack:
+    child = stack.pop()
+    if isinstance(child, kind):
+      names.update(child.names)
+    if isinstance(child, _GLPYTHON_SCOPE_NODES + (ast.ClassDef,)):
+      continue
+    stack.extend(ast.iter_child_nodes(child))
+  return frozenset(names)
+
+def _glpython_info_from_code(node, code):
+  return _GlpythonScopeInfo(frozenset(code.co_varnames) | frozenset(code.co_cellvars), tuple(code.co_cellvars), tuple(code.co_freevars), _glpython_declared(node, ast.Global))
+
+# Compiles a function defined in the module (or in a class) with
+# everything defined inside it, and notes on each of their nodes what
+# CPython's compiler decided (_glpython_scope). A function defined inside
+# another one was noted when the outermost one was.
+def _glpython_analyze_scopes(root):
+  import copy as _copy
+  module = ast.Module(body=[ast.Expr(value=root) if isinstance(root, ast.Lambda) else root], type_ignores=[])
+  try:
+    try:
+      code = compile(module, "<glpython-scopes>", "exec")
+    except (TypeError, ValueError):
+      code = compile(ast.fix_missing_locations(_copy.deepcopy(module)), "<glpython-scopes>", "exec")
+  except SyntaxError:
+    root._glpython_scope = _GlpythonScopeInfo(_glpython_local_names(root) if not isinstance(root, ast.Lambda) else frozenset(a.arg for a in root.args.args), (), (), _glpython_declared(root, ast.Global))
+    return
+  codes = {}
+  def collect(code_object):
+    for const in code_object.co_consts:
+      if isinstance(const, _glpython_types.CodeType):
+        codes.setdefault((const.co_name, const.co_firstlineno), []).append(const)
+        collect(const)
+  collect(code)
+  nodes = sorted((child for child in ast.walk(root) if isinstance(child, _GLPYTHON_SCOPE_NODES)), key=lambda child: (child.lineno, child.col_offset))
+  for child in nodes:
+    if isinstance(child, ast.Lambda):
+      key = ("<lambda>", child.lineno)
+    else:
+      key = (child.name, min([child.lineno] + [decorator.lineno for decorator in child.decorator_list]))
+    found = codes.get(key)
+    if found:
+      child._glpython_scope = _glpython_info_from_code(child, found.pop(0))
+
+def _glpython_scope_info(node):
+  info = getattr(node, "_glpython_scope", None)
+  if info is None:
+    _glpython_analyze_scopes(node)
+    info = getattr(node, "_glpython_scope", None) or _GlpythonScopeInfo(_glpython_local_names(node) if not isinstance(node, ast.Lambda) else frozenset())
+    node._glpython_scope = info
+  return info
 
 # The names local to a function, as Python's compiler decides them
 # (parameters and every name the body assigns, minus global/nonlocal ones).
@@ -406,6 +585,7 @@ def _glpython_pos(node):
   )
 
 def _glpython_append_step(entry):
+  _glpython_attach_frame_locals(entry)
   if _glpython_pending_abbreviations:
     entry["fullValues"] = dict(_glpython_pending_abbreviations)
     _glpython_pending_abbreviations.clear()
@@ -492,6 +672,25 @@ def _glpython_record(node, kind, label, value_text=None, func_name="<module>", e
   _glpython_append_step(entry)
   _glpython_step_count += 1
 
+# Another frame's variables this step changed (P80: a global assigned in a
+# function, an enclosing call's variable in an inner function), for that
+# frame's box or the globals footer.
+def _glpython_attach_frame_locals(entry):
+  if not _glpython_dirty_frames:
+    return
+  changed = {}
+  for frame_id, scope in _glpython_dirty_frames.items():
+    if frame_id == entry["frameId"]:
+      # The frame of the step itself (a call in one step that assigned a
+      # global): its own snapshot, if the step has none.
+      if not entry["locals"]:
+        entry["locals"] = _glpython_snapshot_locals(scope)
+    elif frame_id == 0 or frame_id in _glpython_frame_scopes:
+      changed[str(frame_id)] = _glpython_snapshot_locals(scope)
+  _glpython_dirty_frames.clear()
+  if changed:
+    entry["frameLocals"] = changed
+
 def _glpython_record_call_pending(call_node, name, scope):
   if _glpython_muted:
     return
@@ -515,7 +714,7 @@ def _glpython_record_call_pending(call_node, name, scope):
   # only ever has at most two levels for any given name: the current
   # function's own vars, or the module scope - so resolving which frame
   # "owns" name never needs a real walk, just this one check.
-  lookup_frame_id = _glpython_frame_stack[-1] if (scope.kind == "function" and name in scope.vars) else 0
+  lookup_frame_id = _glpython_frame_stack[-1] if (scope.kind == "function" and (name in scope.vars or name in scope.free)) else 0
   entry = {
     "step": _glpython_step_count,
     "path": _glpython_current_path,
@@ -605,6 +804,10 @@ def _glpython_record_call_enter(call_node, glpython_function, frame_id, parent_f
     # _glpython_box_reason), for the UI's note at the box.
     "boxReason": None if short_form is not None else getattr(glpython_function.node, "_glpython_box_reason", None),
   }
+  # The enclosing variables the function uses, each with the function it
+  # belongs to (P80): their rows follow the call's own ones, «aus …».
+  if glpython_function.cells:
+    entry["enclosing"] = {name: cell.owner for name, cell in glpython_function.cells.items()}
   _glpython_append_step(entry)
   _glpython_step_count += 1
 
@@ -618,7 +821,10 @@ def _glpython_snapshot_locals(scope, limit=80):
   # happens to be able to look it up.
   snapshot = {}
   count = 0
-  for name, value in scope.vars.items():
+  # A call's enclosing variables (P80) follow its own, for the rows
+  # «x 10  aus outer_function» (the call-enter step's `enclosing`).
+  import itertools
+  for name, value in itertools.chain(scope.own_items(), scope.free_items()):
     if count >= limit:
       break
     if name.startswith("_glpython") or (name.startswith("__") and name.endswith("__")):
@@ -648,7 +854,11 @@ def _glpython_flatten_scope(scope):
     chain.append(cursor)
     cursor = cursor.module_scope if cursor.kind == "function" else cursor.parent
   for frame in reversed(chain):
-    merged.update(frame.vars)
+    if frame.kind == "function":
+      merged.update(frame.free_items())
+      merged.update(frame.own_items())
+    else:
+      merged.update(frame.vars)
   return merged
 
 def _glpython_fallback_eval(node, scope):
@@ -671,7 +881,12 @@ def _glpython_fallback_exec(node, scope):
   for name, value in env.items():
     if name.startswith("__") and (name == "__builtins__" or (name in before and before[name] is value)):
       continue
-    if name in scope.vars or scope.parent is None:
+    # In a call only what the statement bound (the module's and enclosing
+    # names are merged in for it), through the call's own rules (P80).
+    if scope.kind == "function":
+      if name not in before or before[name] is not value:
+        scope.set(name, value)
+    elif name in scope.vars or scope.parent is None:
       scope.vars[name] = value
 
 def _glpython_summary_for_node(node):
@@ -959,6 +1174,7 @@ def _glpython_one_step_frame(function, scope, entry_vars, site, state):
     "funcDefPath": function.def_path,
     "paramAnnotations": params,
     "locals": locals_,
+    "enclosing": {name: cell.owner for name, cell in function.cells.items()},
     "substitutions": [[node_id, text] for node_id, text in state[0].items()] if state else [],
     "annotations": [[node_id, text] for node_id, text in state[1].items()] if state else [],
     "path": path,
@@ -970,16 +1186,18 @@ def _glpython_one_step_frame(function, scope, entry_vars, site, state):
   }
 
 class _GlpythonFunction:
-  def __init__(self, node, closure_scope, name=None):
+  def __init__(self, node, closure_scope, name=None, cells=None, info=None):
     self.node = node
     self.closure_scope = closure_scope
+    # Its closure (P80): the cells of the enclosing calls' variables it uses.
+    self._glpython_scope_info = info or _glpython_scope_info(node)
+    self.cells = cells if cells is not None else {free: closure_scope.cell_for(free) for free in self._glpython_scope_info.free_names}
     self.__name__ = name or node.name
     # As Python names it in its messages: "outer.<locals>.inner" for a
     # function defined inside another one.
     outer = _glpython_current_func_stack[-1] if _glpython_current_func_stack else "<module>"
     self.__qualname__ = self.__name__ if outer == "<module>" else f"{outer}.<locals>.{self.__name__}"
     self._glpython_stub = None
-    self._glpython_locals = None
     # The file this "def" itself lives in, so a call-enter step recorded at
     # the *call site* (possibly in a different file, e.g. calling into an
     # imported module) can still tell the UI where to find the function's
@@ -1033,17 +1251,19 @@ class _GlpythonFunction:
         call_vars[arguments.vararg.arg] = args[len(positional_names):]
       if arguments.kwarg:
         call_vars[arguments.kwarg.arg] = {k: v for k, v in kwargs.items() if k not in positional_names}
-      if self._glpython_locals is None:
-        self._glpython_locals = _glpython_local_names(self.node)
       # A call in one step, or inside one, keeps its parameters' values at
       # the call for the frames of an error (_glpython_one_step_frame).
       entry_vars = dict(call_vars) if (one_step or _glpython_muted) else None
       stdout_start = _glpython_stdout_len
-      scope = _glpython_make_function_scope(call_vars, self._glpython_locals)
+      scope = _glpython_make_function_scope(dict(call_vars), self._glpython_scope_info, self.cells, self.__name__)
       _glpython_current_func_stack.append(self.__name__)
       if call_node is not None:
         _glpython_frame_id_counter += 1
         frame_id = _glpython_frame_id_counter
+        _glpython_frame_scopes[frame_id] = scope
+        for cell in scope.vars.values():
+          if isinstance(cell, _GlpythonCell) and cell.owner_scope is scope:
+            cell.owner_frame_id = frame_id
         parent_frame_id = _glpython_frame_stack[-1]
         _glpython_frame_stack.append(frame_id)
         param_annotations = _glpython_param_annotations(self.node, call_vars)
@@ -1114,6 +1334,7 @@ class _GlpythonFunction:
         _glpython_current_func_stack.pop()
         if call_node is not None:
           _glpython_frame_stack.pop()
+          _glpython_frame_scopes.pop(frame_id, None)
     finally:
       _glpython_last_call_frame_id = frame_id
       _glpython_last_call_return = return_info
@@ -1189,7 +1410,8 @@ def _eval_call(node, scope, suppress_none_result=False):
   return value
 
 def _eval_lambda(node, scope):
-  return _GlpythonFunction(ast.FunctionDef(name="<lambda>", args=node.args, body=[ast.Return(value=node.body)], decorator_list=[], returns=None, type_comment=None, lineno=node.lineno, col_offset=node.col_offset, end_lineno=node.end_lineno, end_col_offset=node.end_col_offset), scope)
+  info = _glpython_scope_info(node)
+  return _GlpythonFunction(ast.FunctionDef(name="<lambda>", args=node.args, body=[ast.copy_location(ast.Return(value=node.body), node.body)], decorator_list=[], returns=None, type_comment=None, lineno=node.lineno, col_offset=node.col_offset, end_lineno=node.end_lineno, end_col_offset=node.end_col_offset), scope, info=info)
 
 _EXPR_HANDLERS = {
   ast.Constant: _eval_constant,
@@ -1386,6 +1608,13 @@ def _exec_break(node, scope):
 def _exec_continue(node, scope):
   raise _GlpythonContinue()
 
+def _glpython_return_names(node, scope):
+  if node.value is None:
+    return []
+  known = dict(scope.free_items()) if scope.kind == "function" else {}
+  known.update(scope.own_items() if scope.kind == "function" else scope.vars.items())
+  return [[child._glpython_id, _glpython_safe_repr(known[child.id])] for child in _glpython_names_read(node.value) if child.id in known]
+
 def _exec_return(node, scope):
   # Which return ran, and the values of the call's own variables (parameters
   # and locals) read in its expression, taken before it's evaluated: the
@@ -1393,7 +1622,7 @@ def _exec_return(node, scope):
   # with those names already filled in.
   info = {
     "returnNodeId": getattr(node.value, "_glpython_id", None) if node.value is not None else None,
-    "returnNames": [[child._glpython_id, _glpython_safe_repr(scope.vars[child.id])] for child in _glpython_names_read(node.value) if child.id in scope.vars] if node.value is not None else [],
+    "returnNames": _glpython_return_names(node, scope),
   }
   value = _glpython_eval(node.value, scope) if node.value is not None else None
   # If node.value just got its own "eval" step on this very line (e.g.
@@ -1474,15 +1703,15 @@ def _exec_with(node, scope):
   _glpython_fallback_exec(node, scope)
   _glpython_record(node, "exec", _glpython_node_source(node), None, _glpython_current_func())
 
+# `global` and `nonlocal` only declare: the call's scope knows its global
+# names and cells from the start (_glpython_make_function_scope).
 def _exec_global(node, scope):
-  for name in node.names:
-    if name in _glpython_module_scope.vars:
-      scope.vars[name] = _glpython_module_scope.vars[name]
+  pass
 
 def _exec_delete(node, scope):
   for target in node.targets:
-    if isinstance(target, ast.Name) and target.id in scope.vars:
-      del scope.vars[target.id]
+    if isinstance(target, ast.Name):
+      scope.delete(target.id)
 
 _STMT_HANDLERS = {
   ast.Assign: _exec_assign,
@@ -1504,6 +1733,7 @@ _STMT_HANDLERS = {
   ast.Try: _exec_try,
   ast.With: _exec_with,
   ast.Global: _exec_global,
+  ast.Nonlocal: _exec_global,
   ast.Delete: _exec_delete,
 }
 
@@ -1885,7 +2115,12 @@ def _glpython_fill_scope_from_repl(scope, trees, main_path, values):
   for path, tree in trees.items():
     if path != main_path:
       continue
+    # Nested ones too (P80): a closure of the session is traced as well,
+    # with the cells it keeps.
     for node in tree.body:
+      if isinstance(node, ast.FunctionDef):
+        _glpython_scope_info(node)
+    for node in ast.walk(tree):
       if isinstance(node, ast.FunctionDef):
         defs[("/" + path, node.name, node.lineno)] = (path, node)
   for name, value in values.items():
@@ -1900,7 +2135,24 @@ def _glpython_fill_scope_from_repl(scope, trees, main_path, values):
       if found is not None:
         # _GlpythonFunction takes the file its "def" lives in from here.
         _glpython_current_path = found[0]
-        value = _GlpythonFunction(found[1], scope)
+        # A closure of the session (P80) keeps its cells' values, which
+        # its code object names; the function they belong to is the part
+        # of its qualified name before ".<locals>".
+        code = value.__code__
+        cells = None
+        if value.__closure__:
+          owner = value.__qualname__.rsplit(".<locals>.", 1)[0].rsplit(".", 1)[-1]
+          cells = {}
+          for free, real_cell in zip(code.co_freevars, value.__closure__):
+            try:
+              contents = copy.deepcopy(real_cell.cell_contents)
+            except ValueError:
+              contents = _GLPYTHON_EMPTY
+            except Exception:
+              contents = real_cell.cell_contents
+            cells[free] = _GlpythonCell(free, owner, contents)
+        info = _glpython_info_from_code(found[1], code) if code.co_freevars or code.co_cellvars else None
+        value = _GlpythonFunction(found[1], scope, cells=cells, info=info)
     else:
       try:
         value = copy.deepcopy(value)
@@ -1954,6 +2206,8 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
   _glpython_muted = 0
   _glpython_muted_work = 0
   _glpython_muted_states.clear()
+  _glpython_dirty_frames.clear()
+  _glpython_frame_scopes.clear()
   _glpython_step_count = 0
   _glpython_pending_abbreviations.clear()
   _glpython_full_values.clear()

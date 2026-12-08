@@ -254,6 +254,20 @@ scrolls as in `listTree` (root in the middle, hints at the edges, arrow keys).
 The steps come from `treeModeSteps`, the trees from `buildExpressionTree`
 (`src/treeMode.ts`); `npm run test:tree` checks them on traces of the runtime.
 
+### `global`, closures and `nonlocal` (P80)
+
+The visualizer gives the result of running the program here as well. In a
+function, `global n` makes `n = …` change the module's variable, and the
+globals footer shows the new value in that step. An inner function keeps the
+variables of the enclosing call it uses (Python's cells): every call of the
+enclosing function makes new ones, every call of the same closure shares them,
+and `nonlocal` assigns them. In «Ersetzung» their reads are replaced by their
+values, like a global's. In «Kasten» an inner function's box lists them after
+its own variables, each with **«aus <function>»** (`visualizerFromEnclosing`)
+in its row (`x 10  aus outer_function`), at their current values.
+`npm run test:runtime` (`check-runtime-scopes.py`) compares the programs'
+output with CPython's.
+
 ### Functions in one step (P75)
 
 Every function the traced program defines is stepped through, unless the line
