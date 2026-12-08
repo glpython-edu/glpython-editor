@@ -3045,6 +3045,196 @@ try {
       await page.close()
     }
   })
+  await testCase('p82-scope-arrows', async () => {
+    // P82: arrows between scopes - a global read in a call from its footer
+    // entry, a write to a global into it, a write through nonlocal into the
+    // row «count … aus make_counter» - and every step looks the same
+    // however it is reached: forwards, backwards, by the slider, the first
+    // and last step, after a view option.
+    const label = 'arrows between scopes, steps however reached'
+    const programs = {
+      local: 'def f(x):\n    n = 3\n    return x * n\n\nprint(f(3))\n',
+      counter: 'n = 0\ndef counter():\n    global n\n    n = n + 1\n    print(n)\n\ncounter()\ncounter()\ncounter()\n',
+      closure: 'def outer_function(x):\n    def inner_function(y):\n        return x + y\n    return inner_function\n\nclosure = outer_function(10)\nprint(closure(5))\nprint(closure(20))\n',
+      nonlocal: 'def make_counter():\n    count = 0\n    def inc():\n        nonlocal count\n        count = count + 1\n        return count\n    return inc\n\na = make_counter()\nb = make_counter()\nprint(a(), a(), a(), b())\n',
+    }
+    const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const frame = page.frameLocator('#embed')
+    const button = (name) => frame.getByRole('button', { name })
+    // A step as drawn: its arrows (each end in the canvas's coordinates,
+    // and where it ends: the footer, a variable row or the code), the
+    // view's and the footer's text, the next step's mark.
+    const drawn = () => frame.locator('.visualizer-frame').evaluate((root) => {
+      const canvas = root.querySelector('.visualizer-view > .visualizer-canvas').getBoundingClientRect()
+      const frameRect = root.getBoundingClientRect()
+      const arrows = [...root.querySelectorAll('svg.visualizer-connectors > path:not(.visual-flight-arrow)')].map((path) => {
+        const shift = path.closest('.visualizer-connectors--frame') ? [frameRect.left - canvas.left, frameRect.top - canvas.top] : [0, 0]
+        const numbers = path.getAttribute('d').match(/-?\d+(\.\d+)?/g).map(Number)
+        const [x1, y1, x2, y2] = [numbers[0] + shift[0], numbers[1] + shift[1], numbers.at(-2) + shift[0], numbers.at(-1) + shift[1]]
+        // What an end touches: a variable row (in the footer or a box), or
+        // the code - looked for a few pixels around it.
+        const at = (x, y) => {
+          let code = false
+          for (const [dx, dy] of [[0, 0], [3, 0], [-3, 0], [0, 3], [0, -3], [3, 3], [-3, -3], [3, -3], [-3, 3]]) {
+            const elements = document.elementsFromPoint(x + dx + canvas.left, y + dy + canvas.top)
+            const row = elements.map((e) => e.closest('.locals-row')).find(Boolean)
+            if (row) return `${row.closest('.visualizer-globals') ? 'footer' : 'row'}:${row.dataset.name}`
+            code ||= elements.some((e) => e.closest('.frame-line'))
+          }
+          return code ? 'code' : '?'
+        }
+        return `${at(x1, y1)}->${at(x2, y2)} ${Math.round(x1)},${Math.round(y1)},${Math.round(x2)},${Math.round(y2)}`
+      }).sort()
+      // (Not what fades or flies out of the step before.)
+      const transient = [...root.querySelectorAll('.visualizer-closing-boxes, .visualizer-flights')]
+      for (const element of transient) element.style.display = 'none'
+      const view = root.querySelector('.visualizer-view > .visualizer-canvas').innerText
+      for (const element of transient) element.style.display = ''
+      return JSON.stringify({ arrows, view, footer: root.querySelector('.visualizer-globals')?.innerText ?? '', next: [...root.querySelectorAll('.visualizer-view .visual-next-step')].map((e) => e.innerText).join('|') })
+    })
+    // Waits until the step holds still (a box grows, then its arrows come).
+    const moving = () => frame.locator('.visualizer-frame').evaluate((root) => root.ownerDocument.getAnimations().some((animation) => animation.playState === 'running') || root.querySelector('.visualizer-flights, .visualizer-closing-boxes') !== null)
+    const settled = async () => {
+      let last = null
+      for (let tries = 0; tries < 40; tries += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 60))
+        if (await moving()) continue
+        const now = await drawn()
+        if (now === last) return now
+        last = now
+      }
+      return last ?? drawn()
+    }
+    // The positions: before the start, then each step (the slider's value
+    // is the position minus one).
+    const count = async () => Number(await frame.locator('.visualizer-scrubber').getAttribute('max')) + 2
+    try {
+      const forwards = {}
+      for (const [name, source] of Object.entries(programs)) {
+        await visualize(page, frame, source)
+        await showView(frame, 'Kasten')
+        const steps = await count()
+        const seen = [await settled()]
+        for (let index = 1; index < steps; index += 1) {
+          await button('Nächster Schritt').click()
+          seen.push(await settled())
+        }
+        forwards[name] = seen
+        // Backwards: the same steps.
+        for (let index = steps - 2; index >= 0; index -= 1) {
+          await button('Vorheriger Schritt').click()
+          assert.equal(await settled(), seen[index], `${name}, step ${index} backwards`)
+        }
+        // By the slider, and the last and first step.
+        for (const index of [Math.floor(steps / 2), 2, steps - 2]) {
+          await frame.locator('.visualizer-scrubber').fill(String(index - 1))
+          assert.equal(await settled(), seen[index], `${name}, step ${index} by the slider`)
+        }
+        await button('Letzter Schritt').click()
+        assert.equal(await settled(), seen[steps - 1], `${name}, the last step`)
+        await button('Erster Schritt').click()
+        assert.equal(await settled(), seen[0], `${name}, the first step`)
+        // After a view option, back in «Kasten».
+        await frame.locator('.visualizer-scrubber').fill('1')
+        await showView(frame, 'Ersetzung')
+        await showView(frame, 'Kasten')
+        assert.equal(await settled(), seen[2], `${name}, step 2 after another view`)
+      }
+      const arrowsOf = (name) => forwards[name].map((step) => JSON.parse(step).arrows.map((arrow) => arrow.split(' ')[0]))
+      // The instructor's program: step 2 has the argument's arrow.
+      assert.deepEqual(arrowsOf('local')[2], ['code->row:x'], 'f(3): the argument\'s arrow in step 2')
+      // n = 0, then per call of counter: n read from the footer, written
+      // into it, read again for print(n).
+      const counter = arrowsOf('counter').flat().filter((arrow) => arrow.includes(':n'))
+      assert.deepEqual(counter, ['code->footer:n', ...Array(3).fill(['footer:n->code', 'code->footer:n', 'footer:n->code']).flat()], 'counter: reads and writes of n')
+      // The closure's read arrow, unchanged; nonlocal: a write per call.
+      assert.equal(arrowsOf('closure').flat().filter((arrow) => arrow === 'row:x->code').length, 2, 'closure: x read from its row')
+      const nonlocal = arrowsOf('nonlocal').flat()
+      assert.equal(nonlocal.filter((arrow) => arrow === 'code->row:count').length, 4 + 2, `nonlocal: a write per call of a and b, and count = 0 in each make_counter (${nonlocal})`)
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+    await page.close()
+  })
+  await testCase('p82-function-names', async () => {
+    // P82: function names are dotted like every value that opens a box;
+    // functions in lists read as their names and open the box too; the box
+    // opens in a tree and in the frames inside a one-step call's box; a
+    // generator function isn't listed in «Schritt für Schritt».
+    const label = 'function names: lists, trees, one-step frames, the menu'
+    const page = await openEmbed({}, '?features=visualize,listtree,tree&cap=900')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const frame = page.frameLocator('#embed')
+    const box = frame.locator('#glp-function-peek')
+    const next = frame.getByRole('button', { name: 'Nächster Schritt' })
+    const hoverText = async (locator) => {
+      await locator.hover()
+      await box.waitFor({ timeout: 5000 })
+      const text = await box.innerText()
+      await page.mouse.move(0, 0)
+      await box.waitFor({ state: 'detached', timeout: 5000 })
+      return text
+    }
+    try {
+      // A list of functions in a call box's row.
+      await visualize(page, frame, 'def f(x):\n    return x\n\ndef zaehle(n):\n    for i in range(n):\n        yield i\n\ndef anwenden(fs, x):\n    return [g(x) for g in fs]\n\nprint(anwenden([f, abs], -2))\nprint([len, max])\nprint(list(zaehle(2)))\n')
+      await showView(frame, 'Kasten')
+      let found = false
+      for (let more = true; more && !found; more = await next.isEnabled() && (await next.click(), true)) {
+        const row = frame.locator('.visualizer-view .frame-box .locals-row[data-name="fs"] .locals-value')
+        if (await row.count() && (await row.innerText()) === '[f, abs]') {
+          found = true
+          const abs = row.locator('[data-function-peek]', { hasText: 'abs' })
+          assert.equal(await abs.evaluate((element) => getComputedStyle(element).textDecorationStyle), 'dotted', 'dotted like a value with more')
+          assert.equal(await hoverText(abs), 'Funktion abs.', 'abs in the list')
+          assert.equal(await hoverText(row.locator('[data-function-peek]', { hasText: 'f' })), 'Funktion f.', 'f in the list')
+        }
+      }
+      assert.ok(found, 'the row fs [f, abs]')
+      await last(frame)
+      assert.ok(!(await frame.locator('.visualizer-frame').innerText()).includes('<built-in'), 'no repr of a built-in function')
+      // A generator function isn't in the menu.
+      await frame.getByRole('button', { name: 'Optionen' }).click()
+      const entries = await frame.getByRole('group', { name: 'Schritt für Schritt' }).getByRole('menuitemcheckbox').evaluateAll((items) => items.map((item) => item.textContent))
+      await frame.getByRole('menuitemcheckbox', { name: 'Schritte animieren' }).press('Escape')
+      assert.deepEqual(entries, ['f', 'anwenden'], 'Schritt für Schritt: no zaehle')
+
+      // In a tree: the call's value, once it is one.
+      await visualize(page, frame, 'def outer_function(x):\n    def inner_function(y):\n        return x + y\n    return inner_function\n\nclosure = outer_function(10)\n')
+      await showView(frame, 'Baum')
+      found = false
+      for (let more = true; more && !found; more = await next.isEnabled() && (await next.click(), true)) {
+        const leaf = frame.locator('.visualizer-view .value-tree [data-function-peek]')
+        if (await leaf.count()) {
+          found = true
+          assert.equal(await hoverText(leaf.first()), 'Funktion inner_function, definiert in outer_function. Merkt sich: x = 10.', 'in a tree')
+        }
+      }
+      assert.ok(found, 'inner_function in a tree')
+
+      // In a frame inside a one-step call's box: the box stays open.
+      await visualize(page, frame, `${mark}def anwenden(g, x):\n    return g(x) / 0\n\nprint(anwenden(abs, 3))\n`)
+      await showView(frame, 'Kasten')
+      await last(frame)
+      await trigger(frame).hover()
+      await peek(frame).waitFor({ timeout: 5000 })
+      const inside = peek(frame).locator('[data-function-peek]', { hasText: 'abs' }).first()
+      await inside.hover()
+      await box.waitFor({ timeout: 5000 })
+      assert.equal(await box.innerText(), 'Funktion abs.', 'in a one-step frame')
+      await box.hover()
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      assert.equal(await peek(frame).count(), 1, 'the one-step box stays open')
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+    await page.close()
+  })
   await testCase('p74b-output-leading-spaces', async () => {
     // P74 B (P59.2): a Run's output keeps its first line's leading spaces,
     // and the lines after it stay as printed. The run's final output

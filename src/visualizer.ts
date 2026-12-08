@@ -70,6 +70,9 @@ export type TraceStep = {
   // A function's value (valueText is its name, P81): which function, by its
   // key in TraceResult.functionValues or .functions.
   valueFunction?: string
+  // The functions inside this step's list texts (P82): {shown text:
+  // [[start, end, function key], ...]}.
+  functionTexts?: Record<string, Array<[number, number, string]>>
   // The variables functions keep (their cells, P81) whose values this step
   // changed, by cell key (FunctionValue.cells); null once unbound.
   cells?: Record<string, string | null>
@@ -320,6 +323,17 @@ export function cellValuesUpTo(trace: TraceStep[], uptoStep: number): Map<string
     if (step.cells) for (const [key, text] of Object.entries(step.cells)) values.set(key, text)
   }
   return values
+}
+
+// Where the functions are in the list texts shown as of `uptoStep` (P82),
+// like fullValuesUpTo: {text: [[start, end, function key], ...]}.
+export function functionTextsUpTo(trace: TraceStep[], uptoStep: number): Map<string, Array<[number, number, string]>> {
+  const texts = new Map<string, Array<[number, number, string]>>()
+  for (const step of trace) {
+    if (step.step > uptoStep) break
+    if (step.functionTexts) for (const [text, ranges] of Object.entries(step.functionTexts)) texts.set(text, ranges)
+  }
+  return texts
 }
 
 // Which function each substituted value of a frame is, where it is one
