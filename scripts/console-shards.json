@@ -40,6 +40,8 @@
     "p78-one-step-effect-recursion": 1,
     "p79-recursion-note-error-step": 2,
     "p80-scopes-closures": 3,
-    "p81-function-values": 1
+    "p81-function-values": 1,
+    "p82-scope-arrows": 2,
+    "p82-function-names": 3
   }
 }

@@ -294,8 +294,21 @@ or in a call box's row, or tapping it, opens a box (`#glp-function-peek`,
 strings `visualizerFunctionPeek…`): «Funktion `inner_function`, definiert in
 `outer_function`. Merkt sich: `x` = 10.» for a function defined inside
 another one, with the variables it keeps at the step's values, otherwise
-«Funktion `f`.» The globals footer keeps its own box (the definition, or
-what an imported function does). `npm run test:runtime`
+«Funktion `f`.» The name is dotted like every value that opens a box (P82).
+A function inside a list reads as its name too (`[f, len]`) and opens the
+same box, unless the list itself opens something (its full value, its tree).
+The box also opens in the trees and in the frames inside a one-step call's
+box. The globals footer keeps its own box (the definition, or what an
+imported function does), and a one-step call's box takes precedence. A
+generator function isn't listed under «Schritt für Schritt».
+
+**Arrows between scopes (P82).** A global read in a call gets an arrow from
+its entry in the footer to the name, as other reads do. A write to a global,
+or to an enclosing call's variable through `nonlocal`, gets the arrow of a
+local assignment, into the footer entry or into the row «count … aus
+make_counter». Every step looks the same however it is reached (forwards,
+backwards, the slider, first/last, another view): the arrows of a call's
+arguments no longer wait for its box to grow when the box is already there. `npm run test:runtime`
 (`check-runtime-python.py`) compares the programs' output with CPython's.
 
 ### Functions in one step (P75)

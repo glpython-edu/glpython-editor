@@ -89,6 +89,13 @@ def _glpython_shorten_text(text, limit):
 def _glpython_abbreviated_repr(value, level, depth, active):
   most, head, leaf_limit = level
   kind = type(value)
+  # A function in a list reads as its name too (P82), marked for
+  # _glpython_unmark with the function it is.
+  if isinstance(value, _GLPYTHON_FUNCTION_TYPES + (_GlpythonFunction,)) and isinstance(getattr(value, "__name__", None), str):
+    key = _glpython_function_key(value)
+    if key is not None:
+      _glpython_repr_keys.append(key)
+      return f"\x00{len(_glpython_repr_keys) - 1}\x01{value.__name__}\x02"
   if kind not in (list, tuple, set, frozenset, dict):
     try:
       text = repr(value)
@@ -141,13 +148,20 @@ def _glpython_safe_repr(value, limit=160):
     shown = _glpython_shorten_text(text, min(limit, _GLPYTHON_TEXT_LIMIT) if isinstance(value, str) else limit)
   else:
     shown = None
+    ranges = []
     for level in _GLPYTHON_ABBREVIATION_LEVELS:
-      candidate = _glpython_abbreviated_repr(value, level, 0, set())
+      _glpython_repr_keys.clear()
+      candidate, ranges = _glpython_unmark(_glpython_abbreviated_repr(value, level, 0, set()))
       if len(candidate) <= limit:
         shown = candidate
         break
     if shown is None:
-      shown = text[: limit - 1] + "…"
+      shown, ranges = text[: limit - 1] + "…", []
+    if ranges:
+      # Its functions by name in the full text as well.
+      _glpython_repr_keys.clear()
+      text = _glpython_unmark(_glpython_abbreviated_repr(value, (10 ** 9, 10 ** 9, None), 0, set()))[0]
+      _glpython_pending_function_texts[shown] = ranges
   if shown != text:
     _glpython_note_abbreviation(shown, text, value)
   return shown
@@ -254,6 +268,27 @@ _glpython_function_ids = {}
 _glpython_cell_ids = {}
 _glpython_cells_shown = {}
 _glpython_pending_functions = {}
+# The functions inside a list's text (P82): {shown text: [[start, end,
+# function key], ...]}, for the next recorded step's "functionTexts".
+_glpython_pending_function_texts = {}
+_glpython_repr_keys = []
+
+# A text with its functions' marks taken out, and where they were.
+def _glpython_unmark(text):
+  if "\x00" not in text:
+    return text, []
+  plain = []
+  ranges = []
+  length = 0
+  for part in re.split(r"(\x00\d+\x01[^\x02]*\x02)", text):
+    match = re.fullmatch(r"\x00(\d+)\x01([^\x02]*)\x02", part)
+    if match:
+      name = match.group(2)
+      ranges.append([length, length + len(name), _glpython_repr_keys[int(match.group(1))]])
+      part = name
+    plain.append(part)
+    length += len(part)
+  return "".join(plain), ranges
 
 def _glpython_function_key(value):
   if isinstance(value, _GLPYTHON_FUNCTION_TYPES):
@@ -703,6 +738,9 @@ def _glpython_append_step(entry):
   if entry.get("valueText") is not None and entry["valueText"] in _glpython_pending_functions:
     entry["valueFunction"] = _glpython_pending_functions[entry["valueText"]]
   _glpython_pending_functions.clear()
+  if _glpython_pending_function_texts:
+    entry["functionTexts"] = dict(_glpython_pending_function_texts)
+    _glpython_pending_function_texts.clear()
   if _glpython_cells_shown:
     changed = _glpython_changed_cells()
     if changed:
@@ -2294,6 +2332,11 @@ def _glpython_step_functions(tree, source):
       if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         name = prefix + child.name
         if not isinstance(child, ast.ClassDef):
+          # A generator function always runs in one step (P81): not listed,
+          # nor what it defines.
+          if _glpython_is_generator(child):
+            child._glpython_one_step = True
+            continue
           first = min([child.lineno, *(d.lineno for d in child.decorator_list)])
           marked = first >= 2 and lines[first - 2].strip() == _GLPYTHON_ONE_STEP_MARK
           stepped = _glpython_step_choices.get(name, not marked)
@@ -2571,6 +2614,7 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
   _glpython_cell_ids.clear()
   _glpython_cells_shown.clear()
   _glpython_pending_functions.clear()
+  _glpython_pending_function_texts.clear()
   _glpython_defining_file = "/" + main_path
 
   if "/" not in sys.path:

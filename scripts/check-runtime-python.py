@@ -216,6 +216,14 @@ for step in result["trace"]:
             history[cell].append(text)
 expect("count follows: a's, b's", [history[cells[0]], history[cells[1]]], [["0", "1", "2", "3"], ["0", "1"]])
 
+# Functions in a list read as their names, each marked with its function
+# (P82); a generator function isn't in «Schritt für Schritt».
+result = trace("def f(x):\n    return x\n\ndef zaehle(n):\n    yield n\n\nfs = [f, len, max]\n")
+row = next(step for step in result["trace"] if step["locals"].get("fs"))
+expect("fs: the names", row["locals"]["fs"], "[f, len, max]")
+expect("fs: which functions", row.get("functionTexts", {}).get("[f, len, max]"), [[1, 2, row["locals"]["f"]], [4, 7, "function@builtins#len"], [9, 12, "function@builtins#max"]])
+expect("Schritt für Schritt: no generator function", [entry["name"] for entry in result["stepFunctions"]], ["f"])
+
 # A REPL input after a Run: a generator function of the file stays real
 # Python, as when the file is traced.
 import tempfile

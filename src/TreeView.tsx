@@ -49,7 +49,9 @@ type Ghost = { key: string; placed: PlacedNode; dx: number; dy: number }
 // remaining ancestor and fade, new ones fade in. An edge label (a node's
 // `edgeLabel`) sits just above the node, beside the edge's end. A 'box' node
 // is drawn by `renderBox` (the tree mode's call box), as tall as its rows.
-export function TreeView({ tree, label, className, layout: placedLayout, animate = false, renderBox }: { tree: TreeNode; label: string; className?: string; layout?: TreeLayout; animate?: boolean; renderBox?: (key: string) => ReactNode }) {
+// `renderText` may draw a node's text itself (P82: a function's name that
+// opens its box); undefined keeps the plain text.
+export function TreeView({ tree, label, className, layout: placedLayout, animate = false, renderBox, renderText }: { tree: TreeNode; label: string; className?: string; layout?: TreeLayout; animate?: boolean; renderBox?: (key: string) => ReactNode; renderText?: (node: TreeNode) => ReactNode | undefined }) {
   const computedLayout = useMemo(() => placedLayout ? null : layoutTree(tree), [tree, placedLayout])
   const signature = signatureOf(placedLayout ?? computedLayout!)
   // The same layout object while the tree looks the same, so the effects
@@ -155,7 +157,7 @@ export function TreeView({ tree, label, className, layout: placedLayout, animate
             </span>
           ) : (
             <span key={placed.key} ref={placed.parentKey === null ? rootRef : undefined} aria-hidden="true" data-tree-key={placed.key} className={`${nodeClass(placed)}${entering.has(placed.key) ? ' value-tree-entering' : ''}`} style={{ left: `${placed.x - nodeWidth(placed.node) / 2}ch`, top: `${placed.depth * ROW_HEIGHT}em`, width: `${nodeWidth(placed.node)}ch` }}>
-              {textOf(placed.node)}
+              {renderText?.(placed.node) ?? textOf(placed.node)}
             </span>
           ))}
         </span>
