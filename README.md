@@ -268,6 +268,36 @@ in its row (`x 10  aus outer_function`), at their current values.
 `npm run test:runtime` (`check-runtime-scopes.py`) compares the programs'
 output with CPython's.
 
+### What real Python runs, and function values (P81)
+
+The visualizer never gives a different result from running the program. What
+it can't step through is run by real Python in one step, like a function
+evaluated in one step: a comprehension, a generator expression, a class body
+(and so its methods), an import, a generator function (`yield`). That code
+runs against the live variables, the module's and, in a function, the call's
+own and its cells, and what it changes is written back. So a method sees a
+global changed after the class was defined, and a function defined later.
+`match` and `with` have their own steps: real Python matches a case's pattern
+(or enters the `with`), the visualizer steps through the body, so `return`,
+`break` and `continue` in it work. Each case tried is a step at its pattern.
+`:=` is a step of its own. Defaults are evaluated once, when the `def` runs
+(`acc=[]`, `memo={}`). Positional-only and keyword-only parameters are bound
+as Python binds them. Decorators are applied (a decorator's call is evaluated
+in one step). F-strings apply conversions and format specs (`{x:.2f}`). A
+program Python's compiler refuses (`break` outside a loop) reports Python's
+`SyntaxError` and isn't run.
+
+A function value reads as its name everywhere the visualizer shows a value:
+`closure = inner_function`, and a variable row `closure inner_function`. The
+program's own output keeps Python's repr. Hovering over the name in the code
+or in a call box's row, or tapping it, opens a box (`#glp-function-peek`,
+strings `visualizerFunctionPeek…`): «Funktion `inner_function`, definiert in
+`outer_function`. Merkt sich: `x` = 10.» for a function defined inside
+another one, with the variables it keeps at the step's values, otherwise
+«Funktion `f`.» The globals footer keeps its own box (the definition, or
+what an imported function does). `npm run test:runtime`
+(`check-runtime-python.py`) compares the programs' output with CPython's.
+
 ### Functions in one step (P75)
 
 Every function the traced program defines is stepped through, unless the line

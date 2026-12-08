@@ -5,7 +5,7 @@ import type { Monaco, OnMount } from '@monaco-editor/react'
 import { AlertTriangle, BookOpen, Copy, Square, FileCode2, FlaskConical, Images, Lock, PanelRightClose, PanelRightOpen, ChevronLeft, ChevronRight, Ellipsis, Play, RotateCcw, SkipBack, SkipForward, Sparkles, SquareTerminal, Terminal, Workflow, X } from 'lucide-react'
 import { projectImportsGturtle, type Project } from './project'
 import { GraphicsWindow, type TurtleCommand } from './GraphicsWindow'
-import { buildAnnotationsUpTo, buildEvaluationChain, buildExecutedLinesUpTo, buildLocalsUpTo, enclosingVariables, buildSubstitutionsUpTo, collapseDeepCallChain, globalDefinitionSource, traceHasGlobals, withSessionGlobals, hasEvaluationChain, fullValuesUpTo, valueTreesUpTo, hiddenRangesWithin, removedLines, computeLineOffsets, computeOpenFramesUpTo, indexAstNodes, lineNumberAtOffset, locateNodeRenderedRange, nodeRange, renderFrameSource, substitutionModeSteps, indexShowingStep, stepAtPosition, oneStepFrameTrace, oneStepHasInside, ONE_STEP_FIRST_FRAME_ID, stepPosition, type StepPosition, type AstNode, type CollapsedCalls, type FullValue, type ImportedFunction, type OpenFrame, type BoxReason, type TraceResult, type TraceStep, type VisualizerMode, type CallDisplay } from './visualizer'
+import { buildAnnotationsUpTo, buildEvaluationChain, buildExecutedLinesUpTo, buildLocalsUpTo, enclosingVariables, buildFunctionValuesUpTo, cellValuesUpTo, buildSubstitutionsUpTo, collapseDeepCallChain, globalDefinitionSource, traceHasGlobals, withSessionGlobals, hasEvaluationChain, fullValuesUpTo, valueTreesUpTo, hiddenRangesWithin, removedLines, computeLineOffsets, computeOpenFramesUpTo, indexAstNodes, lineNumberAtOffset, locateNodeRenderedRange, nodeRange, renderFrameSource, substitutionModeSteps, indexShowingStep, stepAtPosition, oneStepFrameTrace, oneStepHasInside, ONE_STEP_FIRST_FRAME_ID, stepPosition, type StepPosition, type AstNode, type CollapsedCalls, type FullValue, type ImportedFunction, type FunctionValue, type OpenFrame, type BoxReason, type TraceResult, type TraceStep, type VisualizerMode, type CallDisplay } from './visualizer'
 import { tokenizePythonFragment, tokenizePythonLines } from './pyHighlight'
 import { GLPYTHON_PYTHON, registerGlpythonPython } from './pythonLanguage'
 import { defineGlpythonTheme, GLPYTHON_THEME } from './monacoTheme'
@@ -90,6 +90,11 @@ type CoreStrings = {
   visualizerRecursionTooDeep?: string
   // After a variable of an enclosing function in a call box (P80).
   visualizerFromEnclosing?: (owner: string) => string
+  // The box a function's name opens (P81): {name}, {owner} and {cells} are
+  // replaced, the names in code font.
+  visualizerFunctionPeek?: string
+  visualizerFunctionPeekInner?: string
+  visualizerFunctionPeekKeeps?: string
   // A Markdown tab's switch (with the host's renderMarkdown): its label, and
   // the file as a page or as its text.
   markdownViewLabel?: string
@@ -578,8 +583,8 @@ function buildLineSegments(
 // a separate highlighting library. Substituted-value/annotation spans keep
 // their own dedicated color instead (see the `className` branch below) and
 // are never re-tokenized.
-function TextSegment({ segment, monaco }: { segment: Extract<LineSegment, { kind: 'text' }>; monaco: Monaco | null }) {
-  if (segment.className || !monaco || segment.text === '') return <ValueText text={segment.text} className={segment.className} annotationNodeId={segment.annotationNodeId} />
+function TextSegment({ segment, monaco, functionKey, peekKey }: { segment: Extract<LineSegment, { kind: 'text' }>; monaco: Monaco | null; functionKey?: string; peekKey?: string }) {
+  if (segment.className || !monaco || segment.text === '') return <ValueText text={segment.text} className={segment.className} annotationNodeId={segment.annotationNodeId} functionKey={functionKey} peekKey={peekKey} />
   const runs = tokenizePythonFragment(monaco, segment.text)
   return <>{runs.map((run, index) => <span key={index} className={run.className}>{run.text}</span>)}</>
 }
@@ -594,6 +599,12 @@ const FullValueContext = createContext<FullValueAccess | null>(null)
 // A function the traced file didn't define (P62) reads
 // "function@<origin>#<name>" in the panels: shown as its kind like any
 // function, without where it comes from (P63; the footer's box says that).
+// A function's panel text (P81): the program's own "function#2", an
+// imported one's "function@parser.py#parse".
+function isFunctionValue(value: string): boolean {
+  return value.startsWith('function#') || (value.startsWith('function@') && value.includes('#'))
+}
+
 function valueKindText(labels: Record<string, string>, value: string): string | null {
   if (Object.hasOwn(labels, value)) return labels[value]
   return value.startsWith('function@') && value.includes('#') ? labels.function : null
@@ -615,10 +626,11 @@ function openOnKey(event: KeyboardEvent, open: () => void) {
 // full value. A span, not a button, so the line's text stays as it was. A
 // long value is plain inline text, which wraps where the line ends.
 const LONG_VALUE_LENGTH = 30
-function ValueText({ text, className: baseClassName, annotationNodeId }: { text: string; className?: string; annotationNodeId?: number }) {
+function ValueText({ text, className: baseClassName, annotationNodeId, functionKey, peekKey }: { text: string; className?: string; annotationNodeId?: number; functionKey?: string; peekKey?: string }) {
   const access = useContext(FullValueContext)
   const full = lookupFullValue(access, text)
   const className = text.length > LONG_VALUE_LENGTH && baseClassName?.includes('visual-substituted-value') ? `${baseClassName} visual-substituted-value--long` : baseClassName
+  if (functionKey && peekKey && !full) return <FunctionName text={text} functionKey={functionKey} peekKey={peekKey} className={className} annotationNodeId={annotationNodeId} />
   if (!access || !full) return <span className={className} data-annotation-node-id={annotationNodeId}>{text}</span>
   const open = () => access.open(full, null)
   return <span className={`${className ?? ''} visual-value-more visual-value-more-text`} data-annotation-node-id={annotationNodeId} role="button" tabIndex={0} title={access.t.visualizerShowFullValue ?? 'Show the full value'} onClick={open} onKeyDown={(event) => openOnKey(event, open)}>{text}</span>
@@ -635,6 +647,44 @@ function fullValueLength(value: FullValue, t: CoreStrings): string | null {
 type TreePeekPayload = { name: string; value: string }
 type TreePeekAccess = { handlers: (key: string, payload: TreePeekPayload) => Record<string, unknown>; openKey: string | null; id: string; hintId: string }
 const TreePeekContext = createContext<TreePeekAccess | null>(null)
+
+// The box a function's name opens (P81): which function it is - where it was
+// defined and the variables it keeps, with their values at the step - over
+// the visualizer's code like the other boxes (useVisualizerPeek). A value
+// that is also a call evaluated in one step (data-one-step) keeps opening
+// that call's box only.
+type FunctionPeekPayload = { key: string }
+type FunctionPeekAccess = { handlers: (key: string, payload: FunctionPeekPayload) => Record<string, unknown>; openKey: string | null; id: string }
+const FunctionPeekContext = createContext<FunctionPeekAccess | null>(null)
+
+function FunctionName({ text, functionKey, peekKey, className, annotationNodeId }: { text: string; functionKey: string; peekKey: string; className?: string; annotationNodeId?: number }) {
+  const access = useContext(FunctionPeekContext)
+  if (!access) return <span className={className} data-annotation-node-id={annotationNodeId}>{text}</span>
+  const handlers = Object.fromEntries(Object.entries(access.handlers(peekKey, { key: functionKey })).map(([name, handler]) => [name, (event: { currentTarget: EventTarget }) => {
+    if (event.currentTarget instanceof Element && event.currentTarget.hasAttribute('data-one-step')) return
+    ;(handler as (event: unknown) => void)(event)
+  }]))
+  return <span className={className} data-annotation-node-id={annotationNodeId} data-function-peek="" tabIndex={0} aria-describedby={access.openKey === peekKey ? access.id : undefined} {...handlers}>{text}</span>
+}
+
+// A text with {name} placeholders, each replaced by a node.
+function fillTemplate(template: string, parts: Record<string, ReactNode>): ReactNode[] {
+  return template.split(/(\{\w+\})/).map((piece, index) => {
+    const placeholder = /^\{(\w+)\}$/.exec(piece)
+    return <Fragment key={index}>{placeholder && Object.hasOwn(parts, placeholder[1]) ? parts[placeholder[1]] : piece}</Fragment>
+  })
+}
+
+// «Funktion inner_function, definiert in outer_function. Merkt sich: x = 10.»
+function FunctionPeekContent({ name, definedIn, kept, t }: { name: string; definedIn: string | null; kept: Array<[string, string]>; t: CoreStrings }) {
+  const code = (text: string) => <code className="visualizer-function-code">{text}</code>
+  return <p className="visualizer-function-text">
+    {definedIn
+      ? fillTemplate(t.visualizerFunctionPeekInner ?? 'Function {name}, defined in {owner}.', { name: code(name), owner: code(definedIn) })
+      : fillTemplate(t.visualizerFunctionPeek ?? 'Function {name}.', { name: code(name) })}
+    {definedIn && kept.length > 0 && <> {fillTemplate(t.visualizerFunctionPeekKeeps ?? 'Remembers: {cells}.', { cells: kept.map(([cellName, text], index) => <Fragment key={cellName}>{index > 0 && ', '}{code(cellName)} = {text}</Fragment>) })}</>}
+  </p>
+}
 
 // A variable in a call box's row; an abbreviated value opens in full, with
 // its length beside it. A list that reads as a tree (with that switch on)
@@ -845,7 +895,7 @@ function GlobalsFooter({ entries, reserveEntries, valueKindLabels, definitionOf,
   if (shownEntry) {
     const [name, value] = shownEntry
     const imported = value !== null ? access?.functions?.[value] : undefined
-    const definition = value !== null && (value === 'function' || value === 'class') ? definitionOf(name) : null
+    const definition = value !== null && (value === 'function' || value.startsWith('function#') || value === 'class') ? definitionOf(name) : null
     peekContent = imported
       ? <ImportedFunctionPeek imported={imported} monaco={monaco} t={access?.t} />
       : definition
@@ -945,7 +995,14 @@ function declareTargetFor(steps: TraceStep[], currentStep: TraceStep | null, nex
     if (onlyTarget && typeof onlyTarget === 'object' && (onlyTarget as AstNode).type === 'Name') varName = (onlyTarget as AstNode).summary
   }
   if (!varName) return null
-  const frameId = nextStep.frameId
+  // A name the step assigns in another frame (P80: a global assigned in a
+  // function) has its row there, the module's in the footer - not a
+  // placeholder in the call's box that the value never reaches (P81).
+  let frameId = nextStep.frameId
+  if (!(varName in nextStep.locals)) {
+    const elsewhere = Object.entries(nextStep.frameLocals ?? {}).find(([, locals]) => varName in locals)
+    if (elsewhere) frameId = Number(elsewhere[0])
+  }
   const currentLocals = buildLocalsUpTo(steps, currentStep?.step ?? -1, frameId)
   if (varName in currentLocals) return null
   return { frameId, varName }
@@ -1258,6 +1315,9 @@ function Frame(props: FrameProps) {
   const lines = rendered.text.split('\n')
   let cursor = 0
   const localEntries: Array<[string, string | null]> = Object.entries(buildLocalsUpTo(trace, uptoStep, frameId))
+  // The substituted values that are functions (P81), for their box.
+  const functionsByNode = buildFunctionValuesUpTo(trace, uptoStep, frameId).get(path)
+  const functionAt = (className: string | undefined, nodeId: number | undefined) => className?.includes('visual-substituted-value') && nodeId !== undefined ? functionsByNode?.get(nodeId) : undefined
   if (declareTarget && declareTarget.frameId === frameId && !localEntries.some(([name]) => name === declareTarget.varName)) {
     localEntries.push([declareTarget.varName, null])
   }
@@ -1317,10 +1377,10 @@ function Frame(props: FrameProps) {
   ) : segment.kind === 'child' ? renderChild(segment.frame!, segmentIndex) : segment.kind === 'group' ? (
 
     <span key={segmentIndex} className={segment.className}>
-      {segment.parts.map((part, partIndex) => <ValueText key={partIndex} text={part.text} className={part.className} annotationNodeId={part.annotationNodeId} />)}
+      {segment.parts.map((part, partIndex) => <ValueText key={partIndex} text={part.text} className={part.className} annotationNodeId={part.annotationNodeId} functionKey={functionAt(part.className, part.annotationNodeId)} peekKey={`${frameId}:${part.annotationNodeId}`} />)}
     </span>
   ) : (
-    <TextSegment key={segmentIndex} segment={segment} monaco={monaco} />
+    <TextSegment key={segmentIndex} segment={segment} monaco={monaco} functionKey={functionAt(segment.className, segment.annotationNodeId)} peekKey={`${frameId}:${segment.annotationNodeId}`} />
   ))
   const lineSegments = (line: string, lineStart: number) => errorRanges.length > 0
     ? buildLineSegments(line, lineStart, rendered.highlights, annotationHighlights, childRanges, errorRanges, 'visual-error-node')
@@ -1405,7 +1465,7 @@ function Frame(props: FrameProps) {
       {!isModule && localEntries.length > 0 && <>
         <div className="frame-divider" />
         <div className="frame-vars">
-          {localEntries.map(([name, value]) => <div className="locals-row" key={name} data-name={name}><span className="locals-name">{name}</span>{value === null ? <span className="locals-value locals-value-pending" key="pending">{'\u2026'}</span> : valueKindText(valueKindLabels, value) !== null ? <span className="locals-value locals-value-kind" key={value}>{valueKindText(valueKindLabels, value)}</span> : <LocalsValue key={value} name={name} value={value} className="locals-value" peekKey={`${frameId}:${name}`} />}{name in enclosing && <span className="locals-from">{enclosingLabel ? enclosingLabel(enclosing[name]) : `from ${enclosing[name]}`}</span>}</div>)}
+          {localEntries.map(([name, value]) => <div className="locals-row" key={name} data-name={name}><span className="locals-name">{name}</span>{value === null ? <span className="locals-value locals-value-pending" key="pending">{'\u2026'}</span> : isFunctionValue(value) ? <FunctionName key={value} text={valueKindText(valueKindLabels, value) ?? value} functionKey={value} peekKey={`${frameId}:row:${name}`} className="locals-value locals-value-kind" /> : valueKindText(valueKindLabels, value) !== null ? <span className="locals-value locals-value-kind" key={value}>{valueKindText(valueKindLabels, value)}</span> : <LocalsValue key={value} name={name} value={value} className="locals-value" peekKey={`${frameId}:${name}`} />}{name in enclosing && <span className="locals-from">{enclosingLabel ? enclosingLabel(enclosing[name]) : `from ${enclosing[name]}`}</span>}</div>)}
         </div>
       </>}
     </div>
@@ -1758,11 +1818,15 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
   // The trees only with their capability; a block without it ignores the
   // stored choice and leaves it as it is.
   const treeMode = treesChosen && workspaceCapabilities.tree
+  // A function reads as its name (P81): the program's own by its key
+  // ("function#2"), an imported one by its panel text.
   const valueKindLabels = useMemo(() => ({
     function: t.valueKindFunction ?? 'function',
     class: t.valueKindClass ?? 'class',
     module: t.valueKindModule ?? 'module',
-  }), [t])
+    ...Object.fromEntries(Object.entries(visualTrace?.functionValues ?? {}).map(([key, value]) => [key, value.name])),
+    ...Object.fromEntries(Object.entries(visualTrace?.functions ?? {}).map(([key, value]) => [key, value.name])),
+  }), [t, visualTrace])
   // The abbreviated value shown in full (FullValueDialog), with its variable's name.
   const [fullValueView, setFullValueView] = useState<{ value: FullValue; name: string | null; tree?: ValueTree } | null>(null)
   // The options menu's «Listen als Baum zeigen» (with listTree).
@@ -2285,6 +2349,11 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
   const treePeekAccess: TreePeekAccess = { handlers: treePeek.handlers, openKey: treePeek.peek?.key ?? null, id: 'glp-tree-peek', hintId: 'glp-tree-peek-hint' }
   const closeTreePeek = treePeek.close
   useEffect(() => { closeTreePeek() }, [currentTraceStep, visualTrace, effectiveMode, treeMode]) // eslint-disable-line react-hooks/exhaustive-deps
+  // A function's box (P81), the same way.
+  const functionPeek = useVisualizerPeek<FunctionPeekPayload>(visualizerFrameRef, (target) => (target instanceof Element ? target : target.parentElement)?.closest('[data-function-peek]') != null)
+  const functionPeekAccess: FunctionPeekAccess = { handlers: functionPeek.handlers, openKey: functionPeek.peek?.key ?? null, id: 'glp-function-peek' }
+  const closeFunctionPeek = functionPeek.close
+  useEffect(() => { closeFunctionPeek() }, [currentTraceStep, visualTrace, effectiveMode, treeMode]) // eslint-disable-line react-hooks/exhaustive-deps
   // The calls evaluated in one step that failed or printed (P76) open what
   // happened inside - the frames down to the error, what they printed - like
   // the footer's entries open a definition (same hook). On every step that
@@ -2368,6 +2437,20 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
     open: (value, name, tree) => setFullValueView({ value, name, tree: workspaceCapabilities.listTree && showListTrees ? tree : undefined }),
     t,
   }), [visualTrace, globalsTrace, currentTraceStep, t, workspaceCapabilities.listTree, showListTrees])
+  // The open function box's content: the function, and the variables it
+  // keeps with their values at this step.
+  const functionPeekKey = functionPeek.peek?.payload.key ?? null
+  const functionPeekNode = useMemo(() => {
+    if (functionPeekKey === null) return null
+    const own: FunctionValue | undefined = visualTrace?.functionValues?.[functionPeekKey]
+    const name = own?.name ?? visualTrace?.functions?.[functionPeekKey]?.name ?? functionPeekKey
+    const cellValues = own?.cells.length ? cellValuesUpTo(globalsTrace, currentTraceStep?.step ?? -1) : null
+    const kept = (own?.cells ?? []).flatMap(([cellName, cellKey]): Array<[string, string]> => {
+      const text = cellValues?.get(cellKey)
+      return text == null ? [] : [[cellName, valueKindText(valueKindLabels, text) ?? text]]
+    })
+    return <FunctionPeekContent name={name} definedIn={own?.definedIn ?? null} kept={kept} t={t} />
+  }, [functionPeekKey, visualTrace, globalsTrace, currentTraceStep, valueKindLabels, t])
   // The step that will run next if the learner clicks "next" - previewed
   // via highlighting its AST span, including before any step has run yet
   // (clampedStepIndex === -1), so the very first statement is shown too.
@@ -3350,7 +3433,7 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
   const visualizerBarNode = <div className="visualizer-bar">{visualizerBarStart}{visualTraceSteps.length > 0 ? <><div className="visualizer-controls"><button type="button" className="icon-button small" aria-label={t.visualizerFirstStep ?? t.visualizerRestart} title={t.visualizerFirstStep ?? t.visualizerRestart} onClick={visualFirstStep} disabled={clampedStepIndex === -1}><SkipBack size={15} /></button><button type="button" className="icon-button small" aria-label={t.visualizerPrevStep} title={t.visualizerPrevStep} onClick={visualStepBack} disabled={clampedStepIndex === -1}><ChevronLeft size={15} /></button><button type="button" className="icon-button small" aria-label={t.visualizerNextStep} title={t.visualizerNextStep} onClick={visualStepForward} disabled={clampedStepIndex >= visualTraceSteps.length - 1}><ChevronRight size={15} /></button><button type="button" className="icon-button small" aria-label={t.visualizerLastStep ?? 'Last step'} title={t.visualizerLastStep ?? 'Last step'} onClick={visualLastStep} disabled={clampedStepIndex >= visualTraceSteps.length - 1}><SkipForward size={15} /></button></div><div className="visualizer-scrubber-track"><input className="visualizer-scrubber" type="range" min={-1} max={Math.max(0, visualTraceSteps.length - 1)} value={clampedStepIndex} onChange={(event) => { setVisualStepIndex(Number(event.target.value)) }} />{errorTraceStep && <span className="visualizer-scrubber-error" title={errorTraceStep.label} style={{ '--marker-position': (visualTraceSteps.indexOf(errorTraceStep) + 1) / Math.max(1, visualTraceSteps.length) } as CSSProperties} />}</div><span className="visualizer-step-count">{clampedStepIndex === -1 ? t.visualizerBeforeStart : t.visualizerStepOf(clampedStepIndex + 1, visualTraceSteps.length)}</span>{visualTrace?.truncated && <span className="visualizer-truncated-hint"><AlertTriangle size={13} />{t.visualizerTruncated}</span>}</> : <span className="visualizer-step-count">{t.visualizerNoSteps}</span>}<div className="visualizer-mode" role="group" aria-label={t.visualizerModeLabel ?? 'Display'}><button type="button" aria-pressed={effectiveMode === 'box'} onClick={() => changeVisualizerMode('box')}>{t.visualizerModeBox ?? 'Box'}</button><button type="button" aria-pressed={effectiveMode === 'substitution'} onClick={() => changeVisualizerMode('substitution')}>{t.visualizerModeSubstitution ?? 'Substitution'}</button></div><OptionsMenu label={t.visualizerOptions ?? 'Options'}><button type="button" role="menuitemcheckbox" aria-checked={animationsEnabled} className="visualizer-options-item" onClick={() => setAnimationsEnabled((enabled) => !enabled)}><span className="visualizer-options-check" aria-hidden="true" />{t.visualizerAnimate}</button>{workspaceCapabilities.listTree && <button type="button" role="menuitemcheckbox" aria-checked={showListTrees} className="visualizer-options-item" onClick={() => setShowListTrees((shown) => !shown)}><span className="visualizer-options-check" aria-hidden="true" />{t.visualizerListTrees ?? 'Show lists as trees'}</button>}{workspaceCapabilities.tree && <button type="button" role="menuitemcheckbox" aria-checked={treeMode} className="visualizer-options-item" onClick={() => changeTrees(!treeMode)}><span className="visualizer-options-check" aria-hidden="true" />{t.visualizerTrees ?? 'Evaluate expressions as trees'}</button>}{(visualTrace?.stepFunctions?.length ?? 0) > 0 && <div role="group" aria-labelledby="glp-step-functions" className="visualizer-options-group"><div id="glp-step-functions" className="visualizer-options-heading">{t.visualizerStepByStep ?? 'Step by step'}</div>{visualTrace!.stepFunctions!.map((entry) => { const stepped = stepChoices[entry.name] ?? !entry.marked; return <button key={entry.name} type="button" role="menuitemcheckbox" aria-checked={stepped} className="visualizer-options-item" onClick={() => changeStepChoice(entry.name, !stepped)}><span className="visualizer-options-check" aria-hidden="true" /><span className="visualizer-options-name">{entry.name}</span></button> })}</div>}{workspaceCapabilities.export && <><button type="button" role="menuitemcheckbox" aria-checked={chainComments} className="visualizer-options-item" onClick={() => changeChainComments(!chainComments)}><span className="visualizer-options-check" aria-hidden="true" />{t.copyChainComments ?? 'Comments'}</button><button type="button" role="menuitem" className="visualizer-options-item visualizer-chain-copy" onClick={copyEvaluationChain} disabled={!canCopyChain}><Copy size={14} aria-hidden="true" />{chainFeedback === 'copied' ? (t.copyChainDone ?? 'Copied') : chainFeedback === 'failed' ? (t.copyChainFailed ?? 'Could not copy') : (t.copyChain ?? 'Copy \u2192 chain')}</button></>}{workspaceCapabilities.stepImages && visualTraceSteps.length > 0 && <button type="button" role="menuitem" className="visualizer-options-item" data-closes-menu onClick={openStepImages}><Images size={14} aria-hidden="true" />{t.stepImages ?? 'Steps as images \u2026'}</button>}</OptionsMenu>{workspaceCapabilities.exitVisualizer && <button type="button" className="icon-button small visualizer-exit" aria-label={t.exitVisualizer} title={t.exitVisualizer} onClick={exitVisualizer}><X size={16} /></button>}</div>
   const visualizerWarningNode = <>{isVisualizing && visualTrace?.error && !errorTraceStep && <div className="visualizer-warning"><AlertTriangle size={14} />{t.visualizerError(visualTrace.error)}</div>}</>
   const editorTabsNode = <div className="editor-tabs">{openFiles.map((path) => { const file = project.files[path]; return <button className={`editor-tab ${activeFile === path ? 'active' : ''}`} key={path} onClick={() => onOpenFile(path)}><span className={`tab-file-icon ${file.kind === 'python' ? 'python' : 'notes'}`}>{file.kind === 'python' ? <FileCode2 size={14} /> : <BookOpen size={14} />}</span><span>{file.path}</span>{file.readOnly && <span className="tab-read-only" role="img" aria-label={t.readOnlyFile ?? 'Read-only: this file can be read but not changed.'} title={t.readOnlyFile ?? 'Read-only: this file can be read but not changed.'}><Lock size={12} /></span>}{workspaceCapabilities.closeFileTabs && <span className="tab-close" role="button" aria-label={t.closeFile(file.path)} onClick={(event) => { event.stopPropagation(); onCloseFile(path) }}><X size={13} /></span>}</button> })}{isMarkdown && !isVisualizing && <div className="markdown-switch" role="group" aria-label={t.markdownViewLabel ?? 'Show the file'}><button type="button" aria-pressed={markdownView === 'page'} onClick={() => setMarkdownViews((views) => ({ ...views, [selectedPath]: 'page' }))}>{t.markdownPage ?? 'View'}</button><button type="button" aria-pressed={markdownView === 'text'} onClick={() => setMarkdownViews((views) => ({ ...views, [selectedPath]: 'text' }))}>{t.markdownText ?? 'Text'}</button></div>}</div>
-  const editorWrapNode = <div className="editor-wrap">{isVisualizing ? <div className={`visualizer-frame${animationsEnabled ? ' visualizer-animated' : ''}`} ref={visualizerFrameRef}><div className="visualizer-view" ref={visualizerScrollRef} data-steady-height={compact ? (!steadyMeasureCurrent || steadyMeasure.pending.length > 0 ? 'measuring' : 'done') : undefined}><div className="visualizer-canvas" ref={visualizerCanvasRef} {...oneStepCanvasEvents}><FullValueContext.Provider value={fullValueAccess}><TreePeekContext.Provider value={treePeekAccess}>{rootFrame(currentStepView)}</TreePeekContext.Provider></FullValueContext.Provider>{animationsEnabled && closingBoxes.length > 0 && <div className="visualizer-closing-boxes">{closingBoxes.map((box) => <div key={box.id} className="visual-closing-box-ghost" style={{ left: box.left, top: box.top, width: box.width, height: box.height }} dangerouslySetInnerHTML={{ __html: box.html }} />)}</div>}{(connectorPaths.length > 0 || flights.length > 0) && <svg className="visualizer-connectors"><defs><marker id="visualizer-arrowhead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>{connectorPaths.map((connector, index) => connector.layer === 'canvas' && <path key={index} d={connector.d} markerEnd="url(#visualizer-arrowhead)" />)}{animationsEnabled && flights.map((flight) => flight.layer === 'canvas' && <path key={`flight-${flight.id}`} className="visual-flight-arrow" d={flight.d} markerEnd="url(#visualizer-arrowhead)" />)}</svg>}{animationsEnabled && flights.length > 0 && <div className="visualizer-flights">{flights.map((flight) => flight.layer === 'canvas' && <span key={flight.id} className="visual-flight-value" style={{ offsetPath: `path('${flight.d}')` }}>{flight.value}</span>)}</div>}</div>{steadyMeasureNode}</div>{showGlobalsFooter && <FullValueContext.Provider value={fullValueAccess}><GlobalsFooter entries={globalEntries} reserveEntries={finalGlobalEntries} valueKindLabels={valueKindLabels} definitionOf={globalDefinitionOf} monaco={monaco} frameRef={visualizerFrameRef} resetKey={visualTrace} /></FullValueContext.Provider>}{fullValueAccess.showTrees && <span id="glp-tree-peek-hint" hidden>{t.showTree ?? 'Show tree'}</span>}{treePeek.peek && fullValueAccess.trees.get(treePeek.peek.payload.value) && <div className="visualizer-globals-peek visualizer-tree-peek" id="glp-tree-peek" {...treePeek.boxProps}><GlobalsPeekTree tree={fullValueAccess.trees.get(treePeek.peek.payload.value)!} label={treePeek.peek.payload.value} /></div>}{oneStepShown && <div className={`visualizer-globals-peek visualizer-one-step-peek${oneStepIsSplit(oneStepShown) ? ' visualizer-one-step-peek--split' : ''}`} id="glp-one-step-peek" {...oneStepPeek.boxProps}><FullValueContext.Provider value={fullValueAccess}>{oneStepPeekContent(oneStepShown)}</FullValueContext.Provider></div>}{(connectorPaths.some((connector) => connector.layer === 'frame') || flights.some((flight) => flight.layer === 'frame')) && <svg className="visualizer-connectors visualizer-connectors--frame"><defs><marker id="visualizer-arrowhead-frame" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>{connectorPaths.map((connector, index) => connector.layer === 'frame' && <path key={index} d={connector.d} markerEnd="url(#visualizer-arrowhead-frame)" />)}{animationsEnabled && flights.map((flight) => flight.layer === 'frame' && <path key={`flight-${flight.id}`} className="visual-flight-arrow" d={flight.d} markerEnd="url(#visualizer-arrowhead-frame)" />)}</svg>}{animationsEnabled && flights.some((flight) => flight.layer === 'frame') && <div className="visualizer-flights visualizer-flights--frame">{flights.map((flight) => flight.layer === 'frame' && <span key={flight.id} className="visual-flight-value" style={{ offsetPath: `path('${flight.d}')` }}>{flight.value}</span>)}</div>}</div> : <>{isMarkdown && markdownView === 'page' && <div className="markdown-page" tabIndex={0} aria-label={selectedPath} dangerouslySetInnerHTML={{ __html: markdownHtml }} />}<div className="editor-host" inert={isMarkdown && markdownView === 'page'}><Editor key="normal-editor" height="100%" language={selectedFile.kind === 'python' ? GLPYTHON_PYTHON : 'markdown'} theme={GLPYTHON_THEME} beforeMount={(instance) => { registerGlpythonPython(instance); defineGlpythonTheme(instance) }} value={selectedFile.code} onChange={updateCode} onMount={setNormalEditor} options={{ minimap: { enabled: false }, bracketPairColorization: { enabled: false }, fontSize: 15, lineHeight: 24, padding: { top: 22 }, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', scrollBeyondLastLine: false, smoothScrolling: true, automaticLayout: true, tabSize: 4, insertSpaces: true, detectIndentation: false, placeholder: t.editorPlaceholder ?? 'Type code here', unicodeHighlight: EDITOR_UNICODE_HIGHLIGHT, readOnly: selectedFile.readOnly === true, domReadOnly: selectedFile.readOnly === true, readOnlyMessage: { value: t.readOnlyFile ?? 'Read-only: this file can be read but not changed.' } }} /></div></>}</div>
+  const editorWrapNode = <div className="editor-wrap">{isVisualizing ? <div className={`visualizer-frame${animationsEnabled ? ' visualizer-animated' : ''}`} ref={visualizerFrameRef}><div className="visualizer-view" ref={visualizerScrollRef} data-steady-height={compact ? (!steadyMeasureCurrent || steadyMeasure.pending.length > 0 ? 'measuring' : 'done') : undefined}><div className="visualizer-canvas" ref={visualizerCanvasRef} {...oneStepCanvasEvents}><FullValueContext.Provider value={fullValueAccess}><TreePeekContext.Provider value={treePeekAccess}><FunctionPeekContext.Provider value={functionPeekAccess}>{rootFrame(currentStepView)}</FunctionPeekContext.Provider></TreePeekContext.Provider></FullValueContext.Provider>{animationsEnabled && closingBoxes.length > 0 && <div className="visualizer-closing-boxes">{closingBoxes.map((box) => <div key={box.id} className="visual-closing-box-ghost" style={{ left: box.left, top: box.top, width: box.width, height: box.height }} dangerouslySetInnerHTML={{ __html: box.html }} />)}</div>}{(connectorPaths.length > 0 || flights.length > 0) && <svg className="visualizer-connectors"><defs><marker id="visualizer-arrowhead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>{connectorPaths.map((connector, index) => connector.layer === 'canvas' && <path key={index} d={connector.d} markerEnd="url(#visualizer-arrowhead)" />)}{animationsEnabled && flights.map((flight) => flight.layer === 'canvas' && <path key={`flight-${flight.id}`} className="visual-flight-arrow" d={flight.d} markerEnd="url(#visualizer-arrowhead)" />)}</svg>}{animationsEnabled && flights.length > 0 && <div className="visualizer-flights">{flights.map((flight) => flight.layer === 'canvas' && <span key={flight.id} className="visual-flight-value" style={{ offsetPath: `path('${flight.d}')` }}>{flight.value}</span>)}</div>}</div>{steadyMeasureNode}</div>{showGlobalsFooter && <FullValueContext.Provider value={fullValueAccess}><GlobalsFooter entries={globalEntries} reserveEntries={finalGlobalEntries} valueKindLabels={valueKindLabels} definitionOf={globalDefinitionOf} monaco={monaco} frameRef={visualizerFrameRef} resetKey={visualTrace} /></FullValueContext.Provider>}{fullValueAccess.showTrees && <span id="glp-tree-peek-hint" hidden>{t.showTree ?? 'Show tree'}</span>}{treePeek.peek && fullValueAccess.trees.get(treePeek.peek.payload.value) && <div className="visualizer-globals-peek visualizer-tree-peek" id="glp-tree-peek" {...treePeek.boxProps}><GlobalsPeekTree tree={fullValueAccess.trees.get(treePeek.peek.payload.value)!} label={treePeek.peek.payload.value} /></div>}{functionPeek.peek && functionPeekNode && <div className="visualizer-globals-peek visualizer-function-peek" id="glp-function-peek" {...functionPeek.boxProps}>{functionPeekNode}</div>}{oneStepShown && <div className={`visualizer-globals-peek visualizer-one-step-peek${oneStepIsSplit(oneStepShown) ? ' visualizer-one-step-peek--split' : ''}`} id="glp-one-step-peek" {...oneStepPeek.boxProps}><FullValueContext.Provider value={fullValueAccess}>{oneStepPeekContent(oneStepShown)}</FullValueContext.Provider></div>}{(connectorPaths.some((connector) => connector.layer === 'frame') || flights.some((flight) => flight.layer === 'frame')) && <svg className="visualizer-connectors visualizer-connectors--frame"><defs><marker id="visualizer-arrowhead-frame" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>{connectorPaths.map((connector, index) => connector.layer === 'frame' && <path key={index} d={connector.d} markerEnd="url(#visualizer-arrowhead-frame)" />)}{animationsEnabled && flights.map((flight) => flight.layer === 'frame' && <path key={`flight-${flight.id}`} className="visual-flight-arrow" d={flight.d} markerEnd="url(#visualizer-arrowhead-frame)" />)}</svg>}{animationsEnabled && flights.some((flight) => flight.layer === 'frame') && <div className="visualizer-flights visualizer-flights--frame">{flights.map((flight) => flight.layer === 'frame' && <span key={flight.id} className="visual-flight-value" style={{ offsetPath: `path('${flight.d}')` }}>{flight.value}</span>)}</div>}</div> : <>{isMarkdown && markdownView === 'page' && <div className="markdown-page" tabIndex={0} aria-label={selectedPath} dangerouslySetInnerHTML={{ __html: markdownHtml }} />}<div className="editor-host" inert={isMarkdown && markdownView === 'page'}><Editor key="normal-editor" height="100%" language={selectedFile.kind === 'python' ? GLPYTHON_PYTHON : 'markdown'} theme={GLPYTHON_THEME} beforeMount={(instance) => { registerGlpythonPython(instance); defineGlpythonTheme(instance) }} value={selectedFile.code} onChange={updateCode} onMount={setNormalEditor} options={{ minimap: { enabled: false }, bracketPairColorization: { enabled: false }, fontSize: 15, lineHeight: 24, padding: { top: 22 }, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', scrollBeyondLastLine: false, smoothScrolling: true, automaticLayout: true, tabSize: 4, insertSpaces: true, detectIndentation: false, placeholder: t.editorPlaceholder ?? 'Type code here', unicodeHighlight: EDITOR_UNICODE_HIGHLIGHT, readOnly: selectedFile.readOnly === true, domReadOnly: selectedFile.readOnly === true, readOnlyMessage: { value: t.readOnlyFile ?? 'Read-only: this file can be read but not changed.' } }} /></div></>}</div>
   const consoleNode = <>{!hideOutputPanel && <section className="output-panel"><div className="output-heading"><div className="output-title"><SquareTerminal size={16} /><span>{t.output}</span>{runtimeState !== 'ready' && <span className={`runtime-badge${runtimeState === 'failed' ? ' runtime-badge--failed' : ''}`}><span className="pulse" /> {t.pyodideRuntime}</span>}</div>{Object.keys(project.files).length > 1 && <span className="output-hint">{t.runsFile(project.mainFile)}</span>}</div><div className="console" ref={outputRef} role="log" onScroll={(event) => { const element = event.currentTarget; consoleAtBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24 }}>{isVisualizing ? <pre className={compact ? 'visual-output-steady' : undefined}><span>{isAtErrorStep ? <>{visualStdout && !visualStdout.endsWith('\n') ? `${visualStdout}\n` : visualStdout}<span className="output-error">{visualTrace?.error}</span></> : visualStdout || t.noOutput}</span>{compact && <span className="visual-output-final" aria-hidden="true">{visualFinalOutput}</span>}</pre> : <><pre>{output}<ErrorHintNote hint={outputErrorHint} t={t} /></pre>{consoleEntries.map((entry) => entry.kind === 'tests' ? <div key={entry.id} data-console-entry={entry.id}><TestReportView report={entry.report} t={t} onVisualizeExample={workspaceCapabilities.visualization ? visualizeExample : null} /></div> : entry.kind === 'note' ? <p key={entry.id} className="console-note" role="note" data-console-entry={entry.id}>{entry.text}</p> : <pre key={entry.id} data-console-entry={entry.id}><ReplTranscriptEntry listTree={workspaceCapabilities.listTree} entry={entry} definitionHint={t.replDefinitionHint ?? 'Definitions belong in the file.'} t={t} onVisualize={workspaceCapabilities.visualization && entry.result && !entry.result.unparsed && !entry.result.untraced && !entry.stale ? () => visualizeReplEntry(entry.id) : undefined} busy={isBusy} /></pre>)}</>}{answeredInputLines.length > 0 && <pre className="console-answered">{answeredInputLines.join('\n')}</pre>}</div>{(workspaceCapabilities.repl || programInput) && <form className={`repl-line${programInput ? ' repl-line--program' : ''}`} onSubmit={(event) => { event.preventDefault(); if (programInput) respondToInput(false); else submitRepl() }}><span className="repl-prompt" aria-hidden="true">{programInput ? inputRequest : '>>>'}</span><input ref={inputFieldRef} className="repl-input" value={programInput ? inputValue : replInput} onChange={(event) => { if (programInput) { setInputValue(event.target.value) } else { setReplInput(event.target.value); setReplHistoryIndex(null) } }} onKeyDown={handleReplKeyDown} aria-label={programInput ? `${t.programInputLabel ?? 'Input for the program'}${inputRequest ? `: ${inputRequest}` : ''}` : t.replInputLabel ?? 'Python input'} spellCheck={false} autoComplete="off" autoCapitalize="off" autoCorrect="off" enterKeyHint="send" /></form>}</section>}</>
   // In the stacked layout the graphics show only while the program draws -
   // for a visualization: if it draws at all, so the panel doesn't appear in

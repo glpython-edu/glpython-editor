@@ -185,6 +185,9 @@
 .locals-name { color: var(--glp-text); font-weight: 600; }
 /* «aus outer_function» after an enclosing variable's value (P80). */
 .locals-from { color: var(--glp-text-muted); font: 12px/1.3 var(--glp-font-ui); white-space: nowrap; }
+/* A function's box (P81): one sentence, the names in the code font. */
+.visualizer-function-text { margin: 0; max-width: 60ch; font-family: var(--glp-font-ui); overflow-wrap: anywhere; }
+.visualizer-function-code { font-family: var(--glp-font-code); }
 .locals-value { color: var(--glp-text); overflow-wrap: anywhere; }
 /* «Funktion» etc. aren't values: they move below a long name rather than
    break inside the word. */

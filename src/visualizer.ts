@@ -67,6 +67,12 @@ export type TraceStep = {
   // function, an enclosing call's variable in an inner function), by frame
   // id (0 = the module).
   frameLocals?: Record<string, Record<string, string>>
+  // A function's value (valueText is its name, P81): which function, by its
+  // key in TraceResult.functionValues or .functions.
+  valueFunction?: string
+  // The variables functions keep (their cells, P81) whose values this step
+  // changed, by cell key (FunctionValue.cells); null once unbound.
+  cells?: Record<string, string | null>
   // The abbreviated texts among this step's values ("[1, 2, 3, 4, 5, …, 100]"),
   // each with its full value's index in TraceResult.values.
   fullValues?: Record<string, number>
@@ -219,6 +225,10 @@ export type TraceResult = {
   // The functions the traced file didn't define, by their panel text
   // ("function@parser.py#parse"): what they do, not how (P62).
   functions?: Record<string, ImportedFunction>
+  // The program's own functions the visualizer showed, by their panel text
+  // ("function#2", P81): name, the function they were defined in, and the
+  // variables they keep.
+  functionValues?: Record<string, FunctionValue>
   // The functions the traced program defines, in the order of their "def"s
   // (a nested one or a method named with what is around it, "Baum.tiefe"),
   // and whether the source marks it for one step (P75).
@@ -299,6 +309,35 @@ export function indexShowingStep(steps: TraceStep[], stepNumber: number): number
 // its signature (null if Python has none for it), its docstring without the
 // doctest examples, and where it comes from (a file or a module's name).
 export type ImportedFunction = { name: string; signature: string | null; doc: string | null; origin: string }
+export type FunctionValue = { name: string; definedIn: string | null; cells: Array<[string, string]> }
+
+// The values of the variables functions keep, as of `uptoStep` (P81): {cell
+// key: value text, null while unbound}.
+export function cellValuesUpTo(trace: TraceStep[], uptoStep: number): Map<string, string | null> {
+  const values = new Map<string, string | null>()
+  for (const step of trace) {
+    if (step.step > uptoStep) break
+    if (step.cells) for (const [key, text] of Object.entries(step.cells)) values.set(key, text)
+  }
+  return values
+}
+
+// Which function each substituted value of a frame is, where it is one
+// (P81), like buildSubstitutionsUpTo: {path: {node id: function key}}.
+export function buildFunctionValuesUpTo(trace: TraceStep[], uptoStep: number, frameId = 0): Map<string, Map<number, string>> {
+  const state = new Map<string, Map<number, string>>()
+  for (const step of trace) {
+    if (step.step > uptoStep) break
+    if (step.frameId !== frameId) continue
+    const byNode = state.get(step.path) ?? new Map<number, string>()
+    state.set(step.path, byNode)
+    if (step.kind === 'loop-iter' && step.resetNodeIds?.length) for (const id of step.resetNodeIds) byNode.delete(id)
+    if (step.valueText === null || step.kind !== 'eval') continue
+    if (step.valueFunction) byNode.set(step.nodeId, step.valueFunction)
+    else byNode.delete(step.nodeId)
+  }
+  return state
+}
 
 // The trace with the session's globals (TraceResult.globals) as a module
 // step before the first one, for what reads the module frame's variables:
