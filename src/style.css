@@ -243,6 +243,25 @@
 .visualizer-one-step-heading { font: 600 13px/1.3 var(--glp-font-ui); }
 .visualizer-one-step-label { margin-top: 2px; color: var(--glp-text-muted); font: 12px/1.3 var(--glp-font-ui); }
 .visualizer-canvas { position: relative; }
+/* Objects with arrows (P83): the module's frame as wide as its code, the
+   objects in a column right of it (the view scrolls sideways where both
+   don't fit), each a small box with its kind on top. A changed value has
+   the variables' mark (.locals-value's pop); the arrows are the read
+   arrows' (.visualizer-connectors), drawn in the layout. */
+.visualizer-with-objects { position: relative; display: flex; align-items: flex-start; width: max-content; min-width: 100%; }
+.visualizer-with-objects > .frame-box--root { flex: none; width: auto; }
+.visualizer-objects { flex: none; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-left: 56px; padding-right: 64px; }
+.visualizer-objects-heading { font: 600 13px/1.3 var(--glp-font-ui); }
+.visualizer-object { box-sizing: border-box; max-width: 40ch; padding: 1px 8px 3px; border: 1px solid var(--glp-border-control); border-radius: var(--glp-radius); background: var(--glp-bg); }
+.visualizer-object-label, .visualizer-object-index { color: var(--glp-text-muted); font: 12px/1.3 var(--glp-font-ui); }
+.visualizer-object-list { display: flex; flex-wrap: wrap; gap: 0 12px; }
+.visualizer-object-element { display: inline-flex; flex-direction: column; align-items: center; }
+.visualizer-object-row { white-space: nowrap; }
+.visualizer-object-value { color: var(--glp-text); }
+.visualizer-object-more { color: var(--glp-text-muted); align-self: flex-end; }
+.visual-object-ref { font-weight: 400; }
+.visualizer-object-arrows { z-index: 1; }
+.visualizer-object-arrows--frame { z-index: 31; }
 /* Steps drawn only to measure their height (compact hosts, see
    steadyHeightCandidates): laid out at the canvas's width, never shown. */
 .visualizer-measure { position: absolute; top: 0; left: 0; height: 0; overflow: hidden; visibility: hidden; pointer-events: none; }

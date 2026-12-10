@@ -42,6 +42,10 @@
     "p80-scopes-closures": 3,
     "p81-function-values": 1,
     "p82-scope-arrows": 2,
-    "p82-function-names": 3
+    "p82-function-names": 3,
+    "p83-objects": 1,
+    "p83-objects-mark": 2,
+    "p83-objects-steps-alike": 4,
+    "p83-objects-ersetzung": 3
   }
 }
