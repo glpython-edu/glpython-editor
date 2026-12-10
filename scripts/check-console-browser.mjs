@@ -3285,6 +3285,10 @@ try {
       rows: Object.fromEntries([...root.querySelectorAll('.visualizer-globals-list .locals-row[data-name], .visualizer-view > .visualizer-canvas .frame-vars .locals-row[data-name]')].map((row) => [`${row.closest('.visualizer-globals') ? 'g' : row.closest('[data-frame-id]').dataset.frameId}:${row.dataset.name}`, valueOf(row.querySelector('.locals-value'))])),
       arrows: root.querySelectorAll('.visualizer-object-arrows > path, .visualizer-object-arrows--frame > path').length,
       code: [...canvas.querySelectorAll('.visual-object-ref')].filter((ref) => !ref.closest('.frame-vars, .visualizer-objects')).length,
+      header: [...canvas.querySelectorAll('.visual-param-annotation [data-object-ref]')].map((ref) => ref.dataset.objectRef),
+      texts: [...canvas.querySelectorAll('.visualizer-object')].map((object) => object.querySelector('.visualizer-object-sequence, .visualizer-object-rows')?.innerText.replace(/\s+/g, ' ').trim() ?? ''),
+      colors: [...new Set([...root.querySelectorAll('.visualizer-object-arrows > path, .visualizer-object-arrows--frame > path, .visualizer-object-arrows marker path, .visual-object-ref')].map((element) => { const style = getComputedStyle(element); return element.matches('.visual-object-ref') ? `dot ${style.color} ${style.opacity}` : element.closest('marker') ? `head ${style.fill}` : `arrow ${style.stroke} ${getComputedStyle(element.closest('svg')).opacity}` }))].sort(),
+      readColors: [...new Set([...root.querySelectorAll('.visualizer-connectors:not(.visualizer-object-arrows):not(.visualizer-object-arrows--frame) > path')].map((path) => getComputedStyle(path).stroke))],
     })
   })
   const objectSteps = async (frame) => {
@@ -3318,7 +3322,34 @@ try {
       assert.equal(await objectsChecked(frame), false, 'off by default')
       await last(frame)
       assert.equal(await frame.locator('.visualizer-with-objects, .visual-object-ref').count(), 0, 'no objects, no ●, with the option off')
-      assert.match(await frame.locator('.visualizer-globals .locals-row[data-name="a"] .locals-value').innerText(), /^\[1, 2/, 'the variable shows its value')
+      // P85 check 1: after b.append(3) the footer shows the new content,
+      // both rows with the mark of a changed value (their value drawn anew).
+      const rowValue = (name) => frame.locator(`.visualizer-globals .locals-row[data-name="${name}"] .locals-value`)
+      assert.deepEqual([await rowValue('a').innerText(), await rowValue('b').innerText()], ['[1, 2, 3]', '[1, 2, 3]'], 'option off: a and b after the append')
+      await frame.getByRole('button', { name: 'Erster Schritt' }).click()
+      const next = frame.getByRole('button', { name: 'Nächster Schritt' })
+      for (let index = 0; index < 3; index += 1) await next.click()
+      assert.deepEqual([await rowValue('a').innerText(), await rowValue('b').innerText()], ['[1, 2]', '[1, 2]'], 'option off: a and b before the append')
+      await frame.locator('.visualizer-globals').evaluate((footer) => { window.__rowsBefore = [...footer.querySelectorAll('.locals-row[data-name="a"] .locals-value, .locals-row[data-name="b"] .locals-value')] })
+      await next.click()
+      assert.deepEqual([await rowValue('a').innerText(), await rowValue('b').innerText()], ['[1, 2, 3]', '[1, 2, 3]'], 'option off: a and b in the append\'s step')
+      assert.deepEqual(await frame.locator('.visualizer-globals').evaluate(() => window.__rowsBefore.map((element) => element.isConnected)), [false, false], 'option off: both rows marked as changed')
+      // P85 check 2: the caller's zahlen in the step of xs.append(0).
+      await showProgram(page, frame, objectPrograms.argument)
+      await frame.getByRole('button', { name: 'Erster Schritt' }).click().catch(() => {})
+      let appended = false
+      while (await next.isEnabled()) {
+        await next.click()
+        const line = await frame.locator('.visualizer-step-count').innerText()
+        const xs = await frame.locator('.frame-vars .locals-row[data-name="xs"] .locals-value').innerText().catch(() => null)
+        if (xs === '[4, 5, 0]') {
+          assert.equal(await rowValue('zahlen').innerText(), '[4, 5, 0]', `option off: zahlen in the step of xs.append(0) (${line})`)
+          appended = true
+          break
+        }
+      }
+      assert.ok(appended, 'option off: xs.append(0) reached')
+      await showProgram(page, frame, objectPrograms.shared)
       await setObjects(frame, true)
       const byKey = (state) => Object.fromEntries(state.objects.map((object) => [object.key, object]))
       for (const view of views) {
@@ -3328,6 +3359,8 @@ try {
         let states = await objectSteps(frame)
         let end = states.at(-1)
         assert.deepEqual(end.objects.map(({ label, values }) => [label, values]), [['Liste', ['1', '2', '3']]], `${view}: shared: one list`)
+        assert.deepEqual(end.texts, ['[1, 2, 3]'], `${view}: shared: in Python's notation`)
+        assert.deepEqual(end.colors, ['arrow rgb(109, 65, 170) 0.55', 'dot rgb(109, 65, 170) 1', 'head rgb(109, 65, 170)'], `${view}: shared: violet arrows and dots`)
         assert.ok(end.rows['g:a'] === end.objects[0].key && end.rows['g:b'] === end.objects[0].key, `${view}: shared: a and b point to it`)
         assert.ok(end.arrows >= 2, `${view}: shared: the arrows`)
         assert.ok(states.some((state) => state.code > 0), `${view}: shared: ● in the code`)
@@ -3337,9 +3370,11 @@ try {
         states = await objectSteps(frame)
         end = states.at(-1)
         const outer = end.objects.find((object) => object.key === end.rows['g:gitter'])
-        assert.equal(end.objects.length, 2, `${view}: grid: two lists`)
+        assert.equal(end.objects.length, 4, `${view}: grid: four lists, those of the statement kept`)
         assert.equal(new Set(outer.values).size, 1, `${view}: grid: three times the same inner list`)
         assert.deepEqual(byKey(end)[outer.values[0]].values, ['1', '0', '0'], `${view}: grid: the inner list`)
+        assert.equal(end.texts[end.objects.indexOf(outer)], '[●, ●, ●]', `${view}: grid: the outer list reads [●, ●, ●]`)
+        assert.equal(end.texts[end.objects.indexOf(byKey(end)[outer.values[0]])], '[1, 0, 0]', `${view}: grid: the inner list reads [1, 0, 0]`)
         if (view === 'Baum') continue
         // 2. xs in the call's box and zahlen: the same list.
         await showProgram(page, frame, objectPrograms.argument)
@@ -3354,6 +3389,14 @@ try {
         const accs = new Set(states.flatMap((state) => Object.entries(state.rows).filter(([name]) => name.endsWith(':acc')).map(([, value]) => value)))
         assert.equal(accs.size, 1, `${view}: defaults: one list in both calls (${[...accs]})`)
         assert.ok(states.some((state) => state.objects.some((object) => object.values.join() === '1,2')), `${view}: defaults: the list has both values`)
+        const acc = [...accs][0]
+        const firstCall = states.findIndex((state) => Object.keys(state.rows).some((name) => name.endsWith(':acc')))
+        const secondCall = states.findIndex((state, index) => index > firstCall && Object.entries(state.rows).some(([name, value]) => name.endsWith(':x') && value === '2'))
+        assert.ok(states.slice(firstCall, secondCall + 1).every((state) => state.objects.some((object) => object.key === acc)), `${view}: defaults: the list stays between the calls`)
+        if (view === 'Kasten') {
+          assert.deepEqual(states[secondCall].header, [acc], `${view}: defaults: f(2)'s header acc=●[1] points to it`)
+          assert.ok(states[secondCall].arrows >= 2, `${view}: defaults: an arrow from the header too (${states[secondCall].arrows})`)
+        }
         // 5. Two «Funktion inc», each with its own «Zelle».
         await showProgram(page, frame, objectPrograms.nonlocal)
         states = await objectSteps(frame)
@@ -3372,12 +3415,19 @@ try {
         const cell = Object.entries(call.rows).find(([name]) => name.endsWith(':x'))[1]
         const inner = call.objects.find((object) => object.label === 'Funktion inner_function')
         assert.deepEqual([byKey(call)[cell].label, byKey(call)[cell].values, inner.values], ['Zelle', ['10'], [cell]], `${view}: closure: «Merkt sich: x» and the row, one cell`)
+        assert.ok(call.colors.includes('arrow rgb(109, 65, 170) 0.55'), `${view}: closure: the arrow to «Zelle» violet (${call.colors})`)
+        const reads = states.flatMap((state) => state.readColors)
+        assert.ok(reads.length > 0 && reads.every((color) => color === 'rgb(75, 85, 99)'), `${view}: closure: read arrows stay grey (${[...new Set(reads)]})`)
         }
-        // 7. Objects nothing points to disappear; with append one list.
+        // 7. P85: every object stays, the lists of "[i]" too, in the order
+        // they were made; only the current xs has an arrow from its row.
         await showProgram(page, frame, objectPrograms.gone)
         states = await objectSteps(frame)
-        assert.ok(states.every((state) => state.objects.length <= 2), `${view}: gone: at most the current list and the new one`)
-        assert.equal(states.at(-1).objects.length, 1, `${view}: gone: one list at the end`)
+        assert.ok(states.every((state, index) => index === 0 || state.objects.length >= states[index - 1].objects.length), `${view}: gone: no object goes`)
+        end = states.at(-1)
+        assert.deepEqual(end.texts, ['[]', '[0]', '[0]', '[1]', '[0, 1]', '[2]', '[0, 1, 2]', '[3]', '[0, 1, 2, 3]'], `${view}: gone: every list kept, in order`)
+        assert.equal(end.rows['g:xs'], end.objects.at(-1).key, `${view}: gone: the current xs is the last`)
+        assert.equal(Object.values(end.rows).filter((value) => value.startsWith('object#')).length, 1, `${view}: gone: one row points to a list`)
         await showProgram(page, frame, objectPrograms.kept)
         states = await objectSteps(frame)
         assert.equal(new Set(states.flatMap((state) => state.objects.map((object) => object.key))).size, 1, `${view}: kept: one list throughout`)
@@ -3391,6 +3441,49 @@ try {
   }
   await testCase('p83-objects', () => objectChecks('objects with arrows: the checks in «Kasten» and with trees', ['Kasten', 'Baum']))
   await testCase('p83-objects-ersetzung', () => objectChecks('objects with arrows: the checks in «Ersetzung»', ['Ersetzung']))
+  await testCase('p85-function-object', async () => {
+    // P85 check 7: «Funktion inc» opens the definition of inc, on hover; on
+    // a touch screen a tap shows it, a second tap or a tap elsewhere hides it.
+    const label = 'objects with arrows: a function object opens its definition'
+    try {
+      for (const touch of [false, true]) {
+        const page = touch
+          ? await openEmbed({}, '?features=visualize,tree&cap=900', 760, origin, { viewport: { width: 820, height: 1180 }, hasTouch: true, isMobile: true })
+          : await openEmbed({}, '?features=visualize,tree&cap=900')
+        await page.emulateMedia({ reducedMotion: 'reduce' })
+        const frame = page.frameLocator('#embed')
+        await showProgram(page, frame, objectPrograms.nonlocal)
+        await showView(frame, 'Kasten')
+        await setObjects(frame, true)
+        await last(frame)
+        const object = frame.locator('.visualizer-object[data-object-definition]').first()
+        const box = frame.locator('#glp-object-definition-peek')
+        const definition = 'def inc():\n    nonlocal count\n    count += 1\n    return count'
+        if (!touch) {
+          await object.hover()
+          await box.waitFor({ timeout: 5000 })
+          assert.equal(await box.innerText(), definition, `hover: the definition of inc: ${JSON.stringify(await box.innerText())}`)
+          await frame.locator('.visualizer-step-count').hover()
+          await box.waitFor({ state: 'detached', timeout: 5000 })
+        } else {
+          await object.tap()
+          await box.waitFor({ timeout: 5000 })
+          assert.equal(await box.innerText(), definition, 'tap: the definition of inc')
+          await object.tap()
+          await box.waitFor({ state: 'detached', timeout: 5000 })
+          await object.tap()
+          await box.waitFor({ timeout: 5000 })
+          await frame.locator('.visualizer-bar').tap({ position: { x: 5, y: 5 } })
+          await box.waitFor({ state: 'detached', timeout: 5000 })
+        }
+        await page.close()
+      }
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+  })
   await testCase('p83-objects-mark', async () => {
     // 8. A block whose program starts with the mark starts ticked; one
     // without it with the stored choice (off), and unticking is kept.

@@ -543,6 +543,10 @@ def _glpython_object_description(value, kind):
     description["label"] = type(value).__name__
   elif kind == "function":
     description["label"] = getattr(value, "__name__", "?")
+    # Where its `def` is, for the box with its definition (P85).
+    node_id = getattr(getattr(value, "node", None), "_glpython_id", None) if isinstance(value, _GlpythonFunction) else None
+    if node_id is not None and value.def_path is not None:
+      description["definition"] = [value.def_path, node_id]
   if size is not None and size > len(items):
     description["more"] = size - len(items)
   return description
@@ -572,15 +576,52 @@ def itertools_chain(*parts):
   for part in parts:
     yield from part
 
+# What an object's description is made of: its parts as the objects
+# themselves (kept, so an address is never taken by a new value while we
+# compare) and whether they alone decide its text. If they are the same
+# ones as at the step before, the description can't have changed.
+_GLPYTHON_STABLE_TYPES = (int, float, complex, str, bytes, bool, type(None))
+
+def _glpython_object_parts(item, kind):
+  import itertools
+  if kind == "list":
+    parts = (len(item), *item[:_GLPYTHON_OBJECT_ITEMS])
+  elif kind == "dict":
+    parts = (len(item), *(part for pair in itertools.islice(item.items(), _GLPYTHON_OBJECT_ITEMS) for part in pair))
+  elif kind == "set":
+    parts = (len(item), *itertools.islice(item, _GLPYTHON_OBJECT_ITEMS))
+  elif kind == "instance":
+    attributes = getattr(item, "__dict__", None)
+    parts = (len(attributes), *(part for pair in itertools.islice(attributes.items(), _GLPYTHON_OBJECT_ITEMS) for part in pair)) if isinstance(attributes, dict) else ()
+  elif kind == "cell":
+    try:
+      parts = (item.cell_contents,)
+    except ValueError:
+      parts = (_GLPYTHON_EMPTY,)
+  else:
+    parts = tuple(cell for _, cell in _glpython_closure_cells(item))
+  stable = all(type(part) in _GLPYTHON_STABLE_TYPES or part is _GLPYTHON_EMPTY or _glpython_object_kind(part) is not None for part in parts)
+  return parts, stable
+
+def _glpython_same_parts(before, after):
+  return len(before) == len(after) and all(one is other for one, other in zip(before, after))
+
+# P85: an object, once seen, stays until the program ends - the visualizer
+# computes nothing about lifetimes. What the step shows (the globals, the
+# open calls' variables, the values their statements still show, `extra`:
+# the frames of a call in one step that failed) only finds the objects not
+# seen before (made inside a built-in or a call in one step); the column
+# shows the first _GLPYTHON_MAX_OBJECTS objects by when they were seen.
+# Each step carries the descriptions that changed.
 def _glpython_attach_objects(entry, scopes=None, extra=()):
+  import itertools
   frame_scopes = _glpython_frame_scopes if scopes is None else scopes
   roots = _glpython_object_roots([frame_scopes[frame_id] for frame_id in sorted(frame_scopes)], extra)
   for frame_id in [0, *sorted(frame_scopes)]:
     roots.extend(value for _, value in (_glpython_live_values.get(frame_id) or {}).values())
-  reachable = {}
   stack = list(reversed(roots))
   seen = set()
-  while stack and len(reachable) < _GLPYTHON_MAX_OBJECTS:
+  while stack and len(seen) < 4 * _GLPYTHON_MAX_OBJECTS:
     item = stack.pop()
     if id(item) in seen:
       continue
@@ -589,19 +630,23 @@ def _glpython_attach_objects(entry, scopes=None, extra=()):
     if kind is None and type(item) is not tuple:
       continue
     if kind is not None:
-      reachable[_glpython_object_key(item)] = (item, kind)
+      known = _glpython_object_ids.get(id(item))
+      if known is not None and known[1] is item:
+        continue
+      _glpython_object_key(item)
     stack.extend(reversed(_glpython_object_children(item, kind)))
   changed = {}
-  for key in list(_glpython_objects_shown):
-    if key not in reachable:
-      del _glpython_objects_shown[key]
-      changed[key] = None
-  for key, (item, kind) in reachable.items():
+  for key, item in itertools.islice(_glpython_object_ids.values(), _GLPYTHON_MAX_OBJECTS):
+    kind = _glpython_object_kind(item)
+    parts, stable = _glpython_object_parts(item, kind)
+    shown = _glpython_objects_shown.get(key)
+    if shown is not None and stable and shown[2] and _glpython_same_parts(shown[0], parts):
+      continue
     description = _glpython_object_description(item, kind)
     text = json.dumps(description)
-    if _glpython_objects_shown.get(key) != text:
-      _glpython_objects_shown[key] = text
+    if shown is None or shown[1] != text:
       changed[key] = description
+    _glpython_objects_shown[key] = (parts, text, stable)
   if changed:
     entry["objects"] = changed
 
@@ -992,6 +1037,7 @@ def _glpython_pos(node):
 
 def _glpython_append_step(entry):
   _glpython_attach_frame_locals(entry)
+  _glpython_attach_changed_rows(entry)
   if entry.get("valueText") is not None and entry["valueText"] in _glpython_pending_functions:
     entry["valueFunction"] = _glpython_pending_functions[entry["valueText"]]
   _glpython_pending_functions.clear()
@@ -1110,6 +1156,96 @@ def _glpython_record(node, kind, label, value_text=None, func_name="<module>", e
         entry["annotateObject"] = key
   _glpython_append_step(entry)
   _glpython_step_count += 1
+
+# The rows each shown frame (the module, the open calls) shows, as the
+# last step that carried them: {frame id: snapshot}.
+_glpython_rows_shown = {}
+
+# Whether a value's text can change while the variable keeps it: a list,
+# dict, set or instance changed in place (a tuple holding one too).
+def _glpython_may_change(value, depth=0):
+  if type(value) in _GLPYTHON_STABLE_TYPES or isinstance(value, (_GlpythonFunction, _glpython_types.FunctionType, _glpython_types.BuiltinFunctionType, type, _glpython_types.ModuleType, range)):
+    return False
+  if type(value) in (tuple, frozenset):
+    return depth < 6 and any(_glpython_may_change(item, depth + 1) for item in itertools_chain(value))
+  return True
+
+def _glpython_pending_notes():
+  return (_glpython_pending_abbreviations, _glpython_pending_trees, _glpython_pending_functions, _glpython_pending_function_texts, _glpython_pending_values)
+
+# A row's text of a value that can change, again only if its parts did: a
+# list, dict or set of numbers, strings and the like whose elements are the
+# same ones as when it was last described reads the same.
+_glpython_row_texts = {}
+
+def _glpython_row_text(value):
+  kind = type(value)
+  if kind in (list, dict, set):
+    parts = tuple(value) if kind is not dict else tuple(part for pair in value.items() for part in pair)
+    if all(type(part) in _GLPYTHON_STABLE_TYPES for part in parts):
+      known = _glpython_row_texts.get(id(value))
+      if known is not None and known[0] is value and _glpython_same_parts(known[1], parts):
+        return known[2]
+      text = _glpython_describe_for_locals_panel(value)
+      _glpython_row_texts[id(value)] = (value, parts, text)
+      return text
+  return _glpython_describe_for_locals_panel(value)
+
+# P85: a value changed in place (`b.append(3)`, `xs[0] = 1`, in a call
+# too) changes the rows of every shown frame that holds it in the same
+# step: the step carries those frames' new snapshots, its own frame's as
+# `locals`, the others' as `frameLocals`. The rule of P80: never a
+# different value from the running program. Each value that can change is
+# described once per step and compared with the text its rows show (with
+# objects, a row showing an object reads its key, which doesn't change).
+def _glpython_attach_changed_rows(entry):
+  frame_id = entry["frameId"]
+  if entry["locals"]:
+    _glpython_rows_shown[frame_id] = entry["locals"]
+  for other, snapshot in (entry.get("frameLocals") or {}).items():
+    _glpython_rows_shown[int(other)] = snapshot
+  frames = [(0, _glpython_module_scope)] if _glpython_module_scope is not None else []
+  frames.extend((other, _glpython_frame_scopes[other]) for other in sorted(_glpython_frame_scopes) if other != 0)
+  texts = {}
+  saved = None
+  for other, scope in frames:
+    shown = _glpython_rows_shown.get(other)
+    if not shown:
+      continue
+    changed = False
+    for name, text in shown.items():
+      value = scope.vars.get(name, _GLPYTHON_EMPTY)
+      if value is _GLPYTHON_EMPTY:
+        value = scope.free.get(name, _GLPYTHON_EMPTY)
+      if isinstance(value, _GlpythonCell):
+        if _glpython_pointers:
+          continue
+        value = value.value
+      if value is _GLPYTHON_EMPTY or not _glpython_may_change(value) or (_glpython_pointers and _glpython_has_object(value)):
+        continue
+      current = texts.get(id(value))
+      if current is None:
+        if saved is None:
+          # Describing a value notes its full value and tree; they are
+          # kept only for the rows that changed.
+          saved = [dict(pending) for pending in _glpython_pending_notes()]
+        current = texts[id(value)] = _glpython_row_text(value)
+      if current != text:
+        changed = True
+        break
+    if not changed:
+      continue
+    snapshot = _glpython_snapshot_locals(scope)
+    _glpython_rows_shown[other] = snapshot
+    if other == frame_id:
+      entry["locals"] = snapshot
+    else:
+      entry.setdefault("frameLocals", {})[str(other)] = snapshot
+    saved = None
+  if saved is not None:
+    for pending, before in zip(_glpython_pending_notes(), saved):
+      pending.clear()
+      pending.update(before)
 
 # Another frame's variables this step changed (P80: a global assigned in a
 # function, an enclosing call's variable in an inner function), for that
@@ -1434,8 +1570,13 @@ def _glpython_eval(node, scope):
     if handler is None:
       value = _glpython_fallback_eval(node, scope)
       _glpython_record(node, "eval", _glpython_node_source(node), _glpython_safe_repr(value), _glpython_current_func())
-      return value
-    return handler(node, scope)
+    else:
+      value = handler(node, scope)
+    # P85: every object an expression gives is one from now on (a list
+    # that only lives in its statement, "[i]" in "xs + [i]", too).
+    if _glpython_pointers and not _glpython_muted and _glpython_object_kind(value) is not None:
+      _glpython_object_key(value)
+    return value
   except BaseException as error:
     # Remembers the innermost student node an exception was raised at,
     # while the frame/func stacks still describe that point (they're
@@ -2931,6 +3072,8 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
   _glpython_pending_function_texts.clear()
   _glpython_object_ids.clear()
   _glpython_objects_shown.clear()
+  _glpython_rows_shown.clear()
+  _glpython_row_texts.clear()
   _glpython_pending_values.clear()
   _glpython_live_values.clear()
   _glpython_own_classes.clear()
@@ -3003,6 +3146,7 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
       # with the result, as the state before its first step, with the full
       # values and trees behind their texts.
       session_globals = {"locals": _glpython_snapshot_locals(_glpython_module_scope)}
+      _glpython_rows_shown[0] = session_globals["locals"]
       if _glpython_pending_abbreviations:
         session_globals["fullValues"] = dict(_glpython_pending_abbreviations)
         _glpython_pending_abbreviations.clear()

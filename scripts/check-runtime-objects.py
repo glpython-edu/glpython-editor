@@ -5,7 +5,10 @@ With them:
 - two names for one list point to one object, which shows the change;
 - `[[0] * 3] * 3`: one outer list, its three elements the same inner one;
 - a closure is an object with its cells; two counters, two cells;
-- an object nothing points to any more is gone in the next step;
+- every object stays until the program ends (P85), even the lists that
+  only lived in their statement;
+- a list changed in place changes the rows that show it in that step, with
+  the option off too (P85);
 - an error step keeps the objects of the boxes open at the error.
 
 Runs the runtime with CPython (no Pyodide needed):
@@ -94,12 +97,24 @@ for step in result["trace"]:
 expect("shared: a and b", (locals_["a"], locals_["b"]), ("object#1", "object#1"))
 expect("shared: the list", objects["object#1"]["items"], [["0", "1"], ["1", "2"], ["2", "3"]])
 
-# One outer list, the same inner one three times; the inner one first.
+# One outer list, the same inner one three times; the inner one first. The
+# lists of the statement ("[0]", "[[0, 0, 0]]") stay too (P85).
 result = trace(PROGRAMS["grid"], True)
 objects = objects_at(result, len(result["trace"]) - 1)
-expect("grid: the lists", sorted(objects), ["object#1", "object#2"])
-expect("grid: the outer list", [value for _, value in objects["object#2"]["items"]], ["object#1"] * 3)
-expect("grid: the inner list", [value for _, value in objects["object#1"]["items"]], ["1", "0", "0"])
+gitter = result["trace"][-1]["locals"]["gitter"] if result["trace"][-1]["locals"] else next(step["locals"]["gitter"] for step in reversed(result["trace"]) if step["locals"].get("gitter"))
+inner = objects[gitter]["items"][0][1]
+expect("grid: the lists", sorted(objects, key=lambda key: int(key[7:])), ["object#1", "object#2", "object#3", "object#4"])
+expect("grid: the outer list", [value for _, value in objects[gitter]["items"]], [inner] * 3)
+expect("grid: the inner list", [value for _, value in objects[inner]["items"]], ["1", "0", "0"])
+expect("grid: the inner one before the outer one", int(inner[7:]) < int(gitter[7:]), True)
+
+# A mutable default: one list, kept between the calls (P85); f(2)'s header
+# points to it.
+result = trace(PROGRAMS["defaults"], True)
+enters = [step for step in result["trace"] if step["kind"] == "call-enter"]
+expect("defaults: one list for both calls", [step["paramAnnotations"][1][4] for step in enters], ["object#1", "object#1"])
+expect("defaults: f(2)'s header", enters[1]["paramAnnotations"][1][1], "=[1]")
+expect("defaults: kept between the calls", "object#1" in objects_at(result, enters[1]["step"] - 1), True)
 
 # Two counters: two functions, each with its own cell.
 result = trace(PROGRAMS["nonlocal"], True)
@@ -116,11 +131,31 @@ function = next(description for description in objects.values() if description["
 expect("closure: x in the call", enter["locals"]["x"], function["items"][0][1])
 expect("closure: the cell", objects[enter["locals"]["x"]], {"kind": "cell", "items": [[None, "10"]]})
 
-# Gone in the next step: at most the current list and the new one.
+# Kept (P85): no object ever goes; the loop's lists in the order they
+# were made ("[i]" before "xs + [i]"), the last one the current xs.
 result = trace(PROGRAMS["gone"], True)
 counts = [len(objects_at(result, index)) for index in range(len(result["trace"]))]
-expect("gone: at most two lists", max(counts), 2)
-expect("gone: one at the end", counts[-1], 1)
+expect("kept: never fewer objects", all(later >= earlier for earlier, later in zip(counts, counts[1:])), True)
+expect("kept: nothing removed", [key for step in result["trace"] for key, description in (step.get("objects") or {}).items() if description is None], [])
+objects = objects_at(result, len(result["trace"]) - 1)
+expect("kept: every list", [[value for _, value in objects[key]["items"]] for key in sorted(objects, key=lambda key: int(key[7:]))], [[], ["0"], ["0"], ["1"], ["0", "1"], ["2"], ["0", "1", "2"], ["3"], ["0", "1", "2", "3"]])
+last_xs = [step["locals"]["xs"] for step in result["trace"] if step["locals"].get("xs")][-1]
+expect("kept: the current xs is the last", last_xs, "object#9")
+
+# A closure's object knows where its def is, for the box with it (P85).
+result = trace(PROGRAMS["nonlocal"], True)
+functions = [description for description in objects_at(result, len(result["trace"]) - 1).values() if description["kind"] == "function"]
+expect("nonlocal: the definition", [description.get("definition", [None])[0] for description in functions], ["main.py", "main.py"])
+
+# A change in place (P85), with the option off: the rows that show the
+# list change in that step, the caller's too.
+result = trace(PROGRAMS["shared"], False)
+append = next(step for step in result["trace"] if step["line"] == 3)
+expect("in place: a and b at the append", (append["locals"].get("a"), append["locals"].get("b")), ("[1, 2, 3]", "[1, 2, 3]"))
+result = trace(PROGRAMS["argument"], False)
+append = next(step for step in result["trace"] if step["line"] == 2 and step["frameId"] != 0)
+expect("in place: xs at the append", append["locals"].get("xs"), "[4, 5, 0]")
+expect("in place: the caller's zahlen at the append", (append.get("frameLocals") or {}).get("0", {}).get("zahlen"), "[4, 5, 0]")
 
 # An instance, a dict holding it, a tuple with a list in it, a set.
 result = trace(PROGRAMS["instance"], True)
