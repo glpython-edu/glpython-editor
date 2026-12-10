@@ -335,13 +335,17 @@ export type FunctionValue = { name: string; definedIn: string | null; cells: Arr
 // text is an object's key ("object#3"), a function's key, a text with the
 // objects in it marked ("(1, \x00object#3\x00)") or a plain text. `more`:
 // how many items aren't shown.
-export type ObjectDescription = { kind: 'list' | 'dict' | 'set' | 'instance' | 'cell' | 'function'; label?: string; items: Array<[string | null, string]>; more?: number; definition?: [string, number] }
+// P86: a class with attributes that are objects (label: its name; `items`
+// those attributes), and a function's `defaults`: how many of its first
+// items are default values («Standardwert»), before the cells it keeps.
+export type ObjectDescription = { kind: 'list' | 'dict' | 'set' | 'instance' | 'cell' | 'function' | 'class'; label?: string; items: Array<[string | null, string]>; more?: number; definition?: [string, number]; defaults?: number }
 
 export function isObjectKey(text: string): boolean {
   return /^object#\d+$/.test(text)
 }
 
-// The objects shown at `uptoStep`, in the order they were made (P83).
+// The objects shown at `uptoStep`, in the order they came (P86: the runtime
+// sends one that comes only after those shown before it).
 export function objectsUpTo(trace: TraceStep[], uptoStep: number): Array<[string, ObjectDescription]> {
   const objects = new Map<string, ObjectDescription>()
   for (const step of trace) {
@@ -351,7 +355,7 @@ export function objectsUpTo(trace: TraceStep[], uptoStep: number): Array<[string
       else objects.set(key, description)
     }
   }
-  return [...objects].sort(([a], [b]) => Number(a.slice(7)) - Number(b.slice(7)))
+  return [...objects]
 }
 
 // Which object each substituted value and loop variable's annotation of a

@@ -5,8 +5,9 @@ With them:
 - two names for one list point to one object, which shows the change;
 - `[[0] * 3] * 3`: one outer list, its three elements the same inner one;
 - a closure is an object with its cells; two counters, two cells;
-- every object stays until the program ends (P85), even the lists that
-  only lived in their statement;
+- an object is shown while a binder reaches it (P86): a variable, a
+  parameter, a cell, a default value, a class attribute; never for a value
+  only the current expression has;
 - a list changed in place changes the rows that show it in that step, with
   the option off too (P85);
 - an error step keeps the objects of the boxes open at the error.
@@ -69,6 +70,12 @@ PROGRAMS = {
     "nonlocal": "def make_counter():\n    count = 0\n    def inc():\n        nonlocal count\n        count += 1\n        return count\n    return inc\n\na = make_counter()\nb = make_counter()\nprint(a())\nprint(a())\nprint(b())\n",
     "closure": "def outer_function(x):\n    def inner_function(y):\n        return x + y\n    return inner_function\n\nclosure = outer_function(10)\nprint(closure(5))\n",
     "gone": "xs = []\nfor i in range(4):\n    xs = xs + [i]\n",
+    "append": "xs = [0]\nxs.append([1])\n",
+    "returned": "def neu():\n    zahlen = [1, 2]\n    return zahlen\n\nprint(neu())\n",
+    "class": "class K:\n    items = []\n\nk1 = K()\nk2 = K()\nk1.items.append(1)\nprint(k2.items)\n",
+    "tuple": "t = ([1], 2)\n",
+    "match": "match [\"gehe\", [3, 4]]:\n    case [\"gehe\", ziel]:\n        print(ziel)\n",
+    "with": "class Ort:\n    def __enter__(self):\n        return self\n    def __exit__(self, *args):\n        return False\n\nwith Ort() as ort:\n    print(1)\n",
     "instance": "class Punkt:\n    def __init__(self, x):\n        self.x = x\n\np = Punkt([1])\nd = {'p': p}\nt = (1, p.x)\ns = {1}\n",
     "error": "def f(xs):\n    xs.append(1)\n    return xs[5]\n\nf([0])\n",
     "one step": "# Visualizer: in einem Schritt\ndef g(xs):\n    return xs[9]\n\ndef f(ys):\n    return g(ys)\n\nprint(f([1]))\n",
@@ -98,19 +105,27 @@ expect("shared: a and b", (locals_["a"], locals_["b"]), ("object#1", "object#1")
 expect("shared: the list", objects["object#1"]["items"], [["0", "1"], ["1", "2"], ["2", "3"]])
 
 # One outer list, the same inner one three times; the inner one first. The
-# lists of the statement ("[0]", "[[0, 0, 0]]") stay too (P85).
+# lists only the statement has ("[0]", "[[0, 0, 0]]") never show (P86).
 result = trace(PROGRAMS["grid"], True)
 objects = objects_at(result, len(result["trace"]) - 1)
 gitter = result["trace"][-1]["locals"]["gitter"] if result["trace"][-1]["locals"] else next(step["locals"]["gitter"] for step in reversed(result["trace"]) if step["locals"].get("gitter"))
 inner = objects[gitter]["items"][0][1]
-expect("grid: the lists", sorted(objects, key=lambda key: int(key[7:])), ["object#1", "object#2", "object#3", "object#4"])
+expect("grid: the lists", sorted(objects, key=lambda key: int(key[7:])), sorted([inner, gitter], key=lambda key: int(key[7:])))
+bound = next(index for index, step in enumerate(result["trace"]) if step["locals"].get("gitter"))
+expect("grid: nothing before gitter is bound", [len(objects_at(result, index)) for index in range(bound)], [0] * bound)
+expect("grid: two lists from then on", [len(objects_at(result, index)) for index in range(bound, len(result["trace"]))], [2] * (len(result["trace"]) - bound))
 expect("grid: the outer list", [value for _, value in objects[gitter]["items"]], [inner] * 3)
 expect("grid: the inner list", [value for _, value in objects[inner]["items"]], ["1", "0", "0"])
 expect("grid: the inner one before the outer one", int(inner[7:]) < int(gitter[7:]), True)
 
 # A mutable default: one list, kept between the calls (P85); f(2)'s header
-# points to it.
+# points to it. The function is an object from its def with «Standardwert
+# acc» (P86).
 result = trace(PROGRAMS["defaults"], True)
+objects = objects_at(result, 0)
+function = next((description for description in objects.values() if description["kind"] == "function"), None)
+expect("defaults: the function at its def", (function or {}).get("label"), "f")
+expect("defaults: its default row", ((function or {}).get("items"), (function or {}).get("defaults")), ([["acc", "object#1"]], 1))
 enters = [step for step in result["trace"] if step["kind"] == "call-enter"]
 expect("defaults: one list for both calls", [step["paramAnnotations"][1][4] for step in enters], ["object#1", "object#1"])
 expect("defaults: f(2)'s header", enters[1]["paramAnnotations"][1][1], "=[1]")
@@ -131,16 +146,57 @@ function = next(description for description in objects.values() if description["
 expect("closure: x in the call", enter["locals"]["x"], function["items"][0][1])
 expect("closure: the cell", objects[enter["locals"]["x"]], {"kind": "cell", "items": [[None, "10"]]})
 
-# Kept (P85): no object ever goes; the loop's lists in the order they
-# were made ("[i]" before "xs + [i]"), the last one the current xs.
+# The loop (P86): one list at a time, the current xs; "[i]" and
+# "xs + [i]" never; the old list goes in the step xs is rebound.
 result = trace(PROGRAMS["gone"], True)
 counts = [len(objects_at(result, index)) for index in range(len(result["trace"]))]
-expect("kept: never fewer objects", all(later >= earlier for earlier, later in zip(counts, counts[1:])), True)
-expect("kept: nothing removed", [key for step in result["trace"] for key, description in (step.get("objects") or {}).items() if description is None], [])
+expect("loop: one list at a time", counts, [1] * len(result["trace"]))
+for index, step in enumerate(result["trace"]):
+    xs = step["locals"].get("xs")
+    if xs:
+        expect(f"loop: step {index} shows the current xs", list(objects_at(result, index)), [xs])
 objects = objects_at(result, len(result["trace"]) - 1)
-expect("kept: every list", [[value for _, value in objects[key]["items"]] for key in sorted(objects, key=lambda key: int(key[7:]))], [[], ["0"], ["0"], ["1"], ["0", "1"], ["2"], ["0", "1", "2"], ["3"], ["0", "1", "2", "3"]])
-last_xs = [step["locals"]["xs"] for step in result["trace"] if step["locals"].get("xs")][-1]
-expect("kept: the current xs is the last", last_xs, "object#9")
+expect("loop: the last list", [[value for _, value in description["items"]] for description in objects.values()], [["0", "1", "2", "3"]])
+
+# Appended into a bound list: shown in the append's step, inside xs.
+result = trace(PROGRAMS["append"], True)
+append = next(index for index, step in enumerate(result["trace"]) if step["line"] == 2)
+objects = objects_at(result, append)
+xs = result["trace"][0]["locals"]["xs"]
+expect("append: the lists", len(objects), 2)
+expect("append: inside xs", objects[xs]["items"][1][1] in objects, True)
+expect("append: not before", len(objects_at(result, append - 1)), 1)
+
+# A returned list that is only printed: shown while neu runs, gone after.
+result = trace(PROGRAMS["returned"], True)
+inside = [index for index, step in enumerate(result["trace"]) if step["frameId"] != 0 and step["locals"].get("zahlen")]
+after = [index for index, step in enumerate(result["trace"]) if step["frameId"] == 0 and step["line"] == 5 and index > inside[0]]
+expect("returned: shown in neu", len(objects_at(result, inside[0])), 1)
+expect("returned: gone after the return", [len(objects_at(result, index)) for index in after], [0] * len(after))
+
+# A class attribute: «Klasse K» with items, one list for both instances.
+result = trace(PROGRAMS["class"], True)
+expect("class: the output", result["output"], "[1]\n")
+objects = objects_at(result, len(result["trace"]) - 1)
+classes = [description for description in objects.values() if description["kind"] == "class"]
+expect("class: K", [(description["label"], [name for name, _ in description["items"]]) for description in classes], [("K", ["items"])])
+expect("class: the list", objects[classes[0]["items"][0][1]]["items"], [["0", "1"]])
+expect("class: from its definition", any(description["kind"] == "class" for description in objects_at(result, 0).values()), True)
+
+# A tuple's list.
+result = trace(PROGRAMS["tuple"], True)
+objects = objects_at(result, 0)
+expect("tuple: the list", [description["items"] for description in objects.values()], [[["0", "1"]]])
+expect("tuple: the row", result["trace"][0]["locals"]["t"], "(\x00" + next(iter(objects)) + "\x00, 2)")
+
+# Bound by real Python: a match pattern's list, a with's object.
+result = trace(PROGRAMS["match"], True)
+bound = next(index for index, step in enumerate(result["trace"]) if step["locals"].get("ziel"))
+expect("match: the list from its binding", [description["items"] for description in objects_at(result, bound).values()], [[["0", "3"], ["1", "4"]]])
+expect("match: nothing before", [len(objects_at(result, index)) for index in range(bound)], [0] * bound)
+result = trace(PROGRAMS["with"], True)
+inside = next(index for index, step in enumerate(result["trace"]) if step["line"] == 8)
+expect("with: the instance", [description.get("label") for description in objects_at(result, inside).values()], ["Ort"])
 
 # A closure's object knows where its def is, for the box with it (P85).
 result = trace(PROGRAMS["nonlocal"], True)

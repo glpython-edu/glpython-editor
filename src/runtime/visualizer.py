@@ -374,10 +374,11 @@ def _glpython_note_tree(shown, value):
 # made in). A row whose value is an object reads as its key; a tuple's text
 # marks the objects in it as "\x00object#<n>\x00". Every recorded step
 # carries "objects": {key: description or None} - what changed since the
-# step before among the objects the step shows, which are those reachable
-# from the global variables, the variables of the open calls and the values
-# the current expressions still show. Display only: nothing here changes
-# what the program does.
+# step before among the objects the step shows (P86: those reachable from
+# a binder - a variable, a parameter, a cell, a default value, a class
+# attribute -, shown from the first step they are reachable in to the last,
+# _glpython_finish_objects). Display only: nothing here changes what the
+# program does.
 # ---------------------------------------------------------------------------
 _glpython_pointers = False
 _glpython_object_ids = {}
@@ -385,11 +386,10 @@ _glpython_objects_shown = {}
 # The values whose texts the steps show, by text, since the last recorded
 # step (to tell which object a substituted value is).
 _glpython_pending_values = {}
-# Per frame: the values its current statement still shows ({node id: (node,
-# value)}), until a value around them replaces them.
-_glpython_live_values = {}
 _GLPYTHON_OBJECT_ITEMS = 40
 _GLPYTHON_MAX_OBJECTS = 80
+# How many objects a step's walk from the binders follows at most.
+_GLPYTHON_REACH_LIMIT = 4 * _GLPYTHON_MAX_OBJECTS
 _glpython_own_classes = {}
 # At the error step: the scopes open where the error happened, and those of
 # the frames of a call in one step that failed ((scopes, extra)).
@@ -422,11 +422,45 @@ def _glpython_closure_cells(value):
     return [(name, cell) for name, cell in zip(value.__code__.co_freevars, value.__closure__) if not name.startswith("__")]
   return []
 
+# What a default value or a class attribute must be for its function or
+# class to become an object (P86): a list, dict, set or instance.
+def _glpython_is_held(value):
+  if isinstance(value, (type, _glpython_types.CellType)):
+    return False
+  return _glpython_is_own_class(type(value)) or isinstance(value, (list, dict, set))
+
+# A function's default values that are objects, in parameter order:
+# [(parameter, value)] (P86).
+def _glpython_function_defaults(value):
+  if isinstance(value, _GlpythonFunction):
+    positional, keyword = value.defaults or ((), {})
+    arguments = value.node.args
+    params = [arg.arg for arg in [*arguments.posonlyargs, *arguments.args]]
+  elif isinstance(value, _glpython_types.FunctionType) and value.__code__.co_filename in _glpython_own_files:
+    positional = value.__defaults__ or ()
+    keyword = value.__kwdefaults__ or {}
+    params = list(value.__code__.co_varnames[:value.__code__.co_argcount])
+  else:
+    return []
+  named = list(zip(params[len(params) - len(positional):], positional)) + list(keyword.items())
+  return [(name, item) for name, item in named if _glpython_is_held(item)]
+
+# A class's attributes that are objects (P86), as Python has them in its
+# __dict__; methods and the others aren't listed.
+def _glpython_class_attributes(cls):
+  if not _glpython_is_own_class(cls):
+    return []
+  try:
+    attributes = list(vars(cls).items())
+  except TypeError:
+    return []
+  return [(name, item) for name, item in attributes if isinstance(name, str) and _glpython_visible_name(name) and _glpython_is_held(item)]
+
 def _glpython_object_kind(value):
   if isinstance(value, _glpython_types.CellType):
     return "cell"
   if isinstance(value, type):
-    return None
+    return "class" if _glpython_class_attributes(value) else None
   if _glpython_is_own_class(type(value)):
     return "instance"
   if isinstance(value, list):
@@ -435,7 +469,7 @@ def _glpython_object_kind(value):
     return "dict"
   if isinstance(value, set):
     return "set"
-  if isinstance(value, (_GlpythonFunction, _glpython_types.FunctionType)) and _glpython_closure_cells(value):
+  if isinstance(value, (_GlpythonFunction, _glpython_types.FunctionType)) and (_glpython_closure_cells(value) or _glpython_function_defaults(value)):
     return "function"
   return None
 
@@ -451,7 +485,9 @@ def _glpython_object_children(value, kind):
     attributes = getattr(value, "__dict__", None)
     return list(itertools.islice(attributes.values(), _GLPYTHON_OBJECT_ITEMS)) if isinstance(attributes, dict) else []
   if kind == "function":
-    return [cell for _, cell in _glpython_closure_cells(value)]
+    return [item for _, item in _glpython_function_defaults(value)] + [cell for _, cell in _glpython_closure_cells(value)]
+  if kind == "class":
+    return [item for _, item in _glpython_class_attributes(value)]
   if kind == "cell":
     try:
       return [value.cell_contents]
@@ -532,7 +568,11 @@ def _glpython_object_description(value, kind):
       items = [[str(name), _glpython_pointer_text(item)] for name, item in itertools.islice(attributes.items(), _GLPYTHON_OBJECT_ITEMS)]
       size = len(attributes)
   elif kind == "function":
-    items = [[name, _glpython_object_key(cell)] for name, cell in _glpython_closure_cells(value)]
+    # «Standardwert acc ●» before «Merkt sich» (P86).
+    defaults = [[name, _glpython_object_key(item)] for name, item in _glpython_function_defaults(value)]
+    items = defaults + [[name, _glpython_object_key(cell)] for name, cell in _glpython_closure_cells(value)]
+  elif kind == "class":
+    items = [[name, _glpython_pointer_text(item)] for name, item in _glpython_class_attributes(value)]
   elif kind == "cell":
     try:
       items = [[None, _glpython_pointer_text(value.cell_contents)]]
@@ -541,12 +581,16 @@ def _glpython_object_description(value, kind):
   description = {"kind": kind, "items": items}
   if kind == "instance":
     description["label"] = type(value).__name__
+  elif kind == "class":
+    description["label"] = value.__name__
   elif kind == "function":
     description["label"] = getattr(value, "__name__", "?")
     # Where its `def` is, for the box with its definition (P85).
     node_id = getattr(getattr(value, "node", None), "_glpython_id", None) if isinstance(value, _GlpythonFunction) else None
     if node_id is not None and value.def_path is not None:
       description["definition"] = [value.def_path, node_id]
+    if defaults:
+      description["defaults"] = len(defaults)
   if size is not None and size > len(items):
     description["more"] = size - len(items)
   return description
@@ -554,9 +598,10 @@ def _glpython_object_description(value, kind):
 def _glpython_visible_name(name):
   return not (name.startswith("_glpython") or (name.startswith("__") and name.endswith("__")))
 
-# What the step shows that can lead to an object: the globals, the open
-# calls' variables (a cell as itself), the values their statements still
-# show, and `extra` (the frames of a call in one step that failed).
+# The binders (P86): the globals, the open calls' variables (a cell as
+# itself) and `extra` (the frames of a call in one step that failed). The
+# cells, default values and class attributes are reached through their
+# functions and classes; the current expression is no binder.
 def _glpython_object_roots(scopes, extra):
   roots = []
   if _glpython_module_scope is not None:
@@ -598,30 +643,27 @@ def _glpython_object_parts(item, kind):
       parts = (item.cell_contents,)
     except ValueError:
       parts = (_GLPYTHON_EMPTY,)
+  elif kind == "class":
+    parts = tuple(part for pair in _glpython_class_attributes(item) for part in pair)
   else:
-    parts = tuple(cell for _, cell in _glpython_closure_cells(item))
+    parts = (*(part for pair in _glpython_function_defaults(item) for part in pair), *(cell for _, cell in _glpython_closure_cells(item)))
   stable = all(type(part) in _GLPYTHON_STABLE_TYPES or part is _GLPYTHON_EMPTY or _glpython_object_kind(part) is not None for part in parts)
   return parts, stable
 
 def _glpython_same_parts(before, after):
   return len(before) == len(after) and all(one is other for one, other in zip(before, after))
 
-# P85: an object, once seen, stays until the program ends - the visualizer
-# computes nothing about lifetimes. What the step shows (the globals, the
-# open calls' variables, the values their statements still show, `extra`:
-# the frames of a call in one step that failed) only finds the objects not
-# seen before (made inside a built-in or a call in one step); the column
-# shows the first _GLPYTHON_MAX_OBJECTS objects by when they were seen.
-# Each step carries the descriptions that changed.
+# P86: the objects reachable from the binders at this step, in the order
+# the walk meets them ("_reach"), and the descriptions among them that
+# changed ("_objectsRaw"). _glpython_finish_objects turns them into each
+# step's "objects" once the trace is recorded.
 def _glpython_attach_objects(entry, scopes=None, extra=()):
-  import itertools
   frame_scopes = _glpython_frame_scopes if scopes is None else scopes
   roots = _glpython_object_roots([frame_scopes[frame_id] for frame_id in sorted(frame_scopes)], extra)
-  for frame_id in [0, *sorted(frame_scopes)]:
-    roots.extend(value for _, value in (_glpython_live_values.get(frame_id) or {}).values())
   stack = list(reversed(roots))
   seen = set()
-  while stack and len(seen) < 4 * _GLPYTHON_MAX_OBJECTS:
+  reach = []
+  while stack and len(reach) < _GLPYTHON_REACH_LIMIT and len(seen) < 20 * _GLPYTHON_REACH_LIMIT:
     item = stack.pop()
     if id(item) in seen:
       continue
@@ -630,14 +672,10 @@ def _glpython_attach_objects(entry, scopes=None, extra=()):
     if kind is None and type(item) is not tuple:
       continue
     if kind is not None:
-      known = _glpython_object_ids.get(id(item))
-      if known is not None and known[1] is item:
-        continue
-      _glpython_object_key(item)
+      reach.append((_glpython_object_key(item), item, kind))
     stack.extend(reversed(_glpython_object_children(item, kind)))
   changed = {}
-  for key, item in itertools.islice(_glpython_object_ids.values(), _GLPYTHON_MAX_OBJECTS):
-    kind = _glpython_object_kind(item)
+  for key, item, kind in reach:
     parts, stable = _glpython_object_parts(item, kind)
     shown = _glpython_objects_shown.get(key)
     if shown is not None and stable and shown[2] and _glpython_same_parts(shown[0], parts):
@@ -647,21 +685,57 @@ def _glpython_attach_objects(entry, scopes=None, extra=()):
     if shown is None or shown[1] != text:
       changed[key] = description
     _glpython_objects_shown[key] = (parts, text, stable)
+  entry["_reach"] = [key for key, _, _ in reach]
   if changed:
-    entry["objects"] = changed
+    entry["_objectsRaw"] = changed
 
-# A value the step shows in its statement: it replaces those inside it.
-def _glpython_note_live_value(node, value):
-  live = _glpython_live_values.setdefault(_glpython_frame_stack[-1], {})
-  for node_id, (other, _) in list(live.items()):
-    parent = other
-    while parent is not None:
-      if parent is node:
-        del live[node_id]
-        break
-      parent = getattr(parent, "_glpython_parent", None)
-  if _glpython_has_object(value):
-    live[node._glpython_id] = (node, value)
+# P86: each object is shown from the first step it is reachable in to the
+# last, in between too; by first appearance (then as made: the parts before
+# the whole), at most _GLPYTHON_MAX_OBJECTS at a time. The shown ones are
+# always the first of those reachable around the step, so one that comes
+# later is always below them. Each step gets what changed: an object that
+# comes (its description), one whose description changed, one that goes
+# (None).
+def _glpython_finish_objects(steps):
+  first = {}
+  last = {}
+  for index, entry in enumerate(steps):
+    for key in entry.get("_reach", ()):
+      first.setdefault(key, index)
+      last[key] = index
+  order = sorted(first, key=lambda key: (first[key], int(key[7:])))
+  rank = {key: position for position, key in enumerate(order)}
+  starting = {}
+  ending = {}
+  for key in order:
+    starting.setdefault(first[key], []).append(key)
+    ending.setdefault(last[key], []).append(key)
+  active = set()
+  latest = {}
+  shown = []
+  shown_set = set()
+  for index, entry in enumerate(steps):
+    raw = entry.pop("_objectsRaw", None) or {}
+    entry.pop("_reach", None)
+    entry.pop("objects", None)
+    latest.update(raw)
+    if index in starting or index - 1 in ending:
+      active.update(starting.get(index, ()))
+      active.difference_update(ending.get(index - 1, ()))
+      now = sorted(active, key=rank.__getitem__)[:_GLPYTHON_MAX_OBJECTS]
+    else:
+      now = shown
+    now_set = set(now)
+    changed = {}
+    for key in now:
+      if key not in shown_set or key in raw:
+        changed[key] = latest[key]
+    for key in shown:
+      if key not in now_set:
+        changed[key] = None
+    if changed:
+      entry["objects"] = changed
+    shown, shown_set = now, now_set
 
 # ---------------------------------------------------------------------------
 # Scopes, as CPython has them (P80). The module's variables are a dict; a
@@ -1147,8 +1221,6 @@ def _glpython_record(node, kind, label, value_text=None, func_name="<module>", e
       key = _glpython_object_key(value)
       if key is not None:
         entry["valueObject"] = key
-    if kind == "eval" and entry["nodeId"] is not None:
-      _glpython_note_live_value(node, None if value is _GLPYTHON_EMPTY else value)
     if annotate_text is not None and annotate_text.startswith("="):
       annotated = _glpython_pending_values.get(annotate_text[1:], _GLPYTHON_EMPTY)
       key = None if annotated is _GLPYTHON_EMPTY else _glpython_object_key(annotated)
@@ -2555,8 +2627,6 @@ _STMT_HANDLERS = {
 }
 
 def _glpython_exec_stmt(node, scope):
-  if _glpython_pointers and not _glpython_muted:
-    _glpython_live_values.pop(_glpython_frame_stack[-1], None)
   try:
     handler = _STMT_HANDLERS.get(type(node))
     if handler is None:
@@ -3075,7 +3145,6 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
   _glpython_rows_shown.clear()
   _glpython_row_texts.clear()
   _glpython_pending_values.clear()
-  _glpython_live_values.clear()
   _glpython_own_classes.clear()
   _glpython_defining_file = "/" + main_path
 
@@ -3155,10 +3224,7 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
         _glpython_pending_trees.clear()
       # The objects they lead to (P83), for the state before the first step.
       if _glpython_pointers:
-        objects = {}
-        _glpython_attach_objects(objects, {}, ())
-        if objects:
-          session_globals["objects"] = objects["objects"]
+        _glpython_attach_objects(session_globals, {}, ())
         _glpython_pending_values.clear()
     _glpython_current_path = main_path
     main_tree = trees.get(main_path)
@@ -3193,6 +3259,8 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
     sys.stderr = original_stderr
     sys.modules["__main__"] = original_main
 
+  if _glpython_pointers:
+    _glpython_finish_objects(([session_globals] if session_globals is not None else []) + _glpython_trace_log)
   return json.dumps({
     "trace": _glpython_trace_log,
     "ast": ast_by_file,
