@@ -3245,6 +3245,13 @@ try {
     closure: 'def outer_function(x):\n    def inner_function(y):\n        return x + y\n    return inner_function\n\nclosure = outer_function(10)\nprint(closure(5))\nprint(closure(20))\n',
     gone: 'xs = []\nfor i in range(4):\n    xs = xs + [i]\n',
     kept: 'xs = []\nfor i in range(4):\n    xs.append(i)\n',
+    // P86
+    append: 'xs = [0]\nxs.append([1])\n',
+    returned: 'def neu():\n    zahlen = [1, 2]\n    return zahlen\n\nprint(neu())\n',
+    klass: 'class K:\n    items = []\n\nk1 = K()\nk2 = K()\nk1.items.append(1)\nprint(k2.items)\n',
+    tuple: 't = ([1], 2)\n',
+    match: 'match ["gehe", [3, 4]]:\n    case ["gehe", ziel]:\n        print(ziel)\n',
+    with: 'class Ort:\n    def __enter__(self):\n        return self\n    def __exit__(self, *args):\n        return False\n\nwith Ort() as ort:\n    print(1)\n',
   }
   // Waits for the program's first and last line in the view.
   const showProgram = async (page, frame, source) => {
@@ -3285,6 +3292,9 @@ try {
       rows: Object.fromEntries([...root.querySelectorAll('.visualizer-globals-list .locals-row[data-name], .visualizer-view > .visualizer-canvas .frame-vars .locals-row[data-name]')].map((row) => [`${row.closest('.visualizer-globals') ? 'g' : row.closest('[data-frame-id]').dataset.frameId}:${row.dataset.name}`, valueOf(row.querySelector('.locals-value'))])),
       arrows: root.querySelectorAll('.visualizer-object-arrows > path, .visualizer-object-arrows--frame > path').length,
       code: [...canvas.querySelectorAll('.visual-object-ref')].filter((ref) => !ref.closest('.frame-vars, .visualizer-objects')).length,
+      codeKeys: [...canvas.querySelectorAll('.visual-object-ref')].filter((ref) => !ref.closest('.frame-vars, .visualizer-objects')).map((ref) => ref.dataset.objectRef),
+      marks: canvas.innerText.split('●').length - 1,
+      rowTexts: Object.fromEntries([...root.querySelectorAll('.visualizer-globals-list .locals-row[data-name]')].map((row) => [row.dataset.name, row.querySelector('.locals-value').innerText.trim()])),
       header: [...canvas.querySelectorAll('.visual-param-annotation [data-object-ref]')].map((ref) => ref.dataset.objectRef),
       texts: [...canvas.querySelectorAll('.visualizer-object')].map((object) => object.querySelector('.visualizer-object-sequence, .visualizer-object-rows')?.innerText.replace(/\s+/g, ' ').trim() ?? ''),
       colors: [...new Set([...root.querySelectorAll('.visualizer-object-arrows > path, .visualizer-object-arrows--frame > path, .visualizer-object-arrows marker path, .visual-object-ref')].map((element) => { const style = getComputedStyle(element); return element.matches('.visual-object-ref') ? `dot ${style.color} ${style.opacity}` : element.closest('marker') ? `head ${style.fill}` : `arrow ${style.stroke} ${getComputedStyle(element.closest('svg')).opacity}` }))].sort(),
@@ -3370,7 +3380,10 @@ try {
         states = await objectSteps(frame)
         end = states.at(-1)
         const outer = end.objects.find((object) => object.key === end.rows['g:gitter'])
-        assert.equal(end.objects.length, 4, `${view}: grid: four lists, those of the statement kept`)
+        assert.equal(end.objects.length, 2, `${view}: grid: two lists, never those of the statement (P86)`)
+        const bound = states.findIndex((state) => state.rows['g:gitter']?.startsWith('object#'))
+        assert.ok(bound > 0 && states.slice(0, bound).every((state) => state.objects.length === 0) && states.slice(bound).every((state) => state.objects.length === 2), `${view}: grid: none before gitter is bound, two from then on (${states.map((state) => state.objects.length)})`)
+        assert.equal(states[bound].texts[states[bound].objects.indexOf(states[bound].objects.find((object) => object.key !== states[bound].rows['g:gitter']))], '[0, 0, 0]', `${view}: grid: the inner list before the item assignment`)
         assert.equal(new Set(outer.values).size, 1, `${view}: grid: three times the same inner list`)
         assert.deepEqual(byKey(end)[outer.values[0]].values, ['1', '0', '0'], `${view}: grid: the inner list`)
         assert.equal(end.texts[end.objects.indexOf(outer)], '[●, ●, ●]', `${view}: grid: the outer list reads [●, ●, ●]`)
@@ -3393,6 +3406,11 @@ try {
         const firstCall = states.findIndex((state) => Object.keys(state.rows).some((name) => name.endsWith(':acc')))
         const secondCall = states.findIndex((state, index) => index > firstCall && Object.entries(state.rows).some(([name, value]) => name.endsWith(':x') && value === '2'))
         assert.ok(states.slice(firstCall, secondCall + 1).every((state) => state.objects.some((object) => object.key === acc)), `${view}: defaults: the list stays between the calls`)
+        // P86: «Funktion f» with «Standardwert acc ●» from the def.
+        const defined = states.findIndex((state) => state.rows['g:f']?.startsWith('object#'))
+        const fn = states[defined].objects.find((object) => object.label === 'Funktion f')
+        assert.ok(fn && fn.values[0] === acc, `${view}: defaults: «Funktion f» from its def (${JSON.stringify(states[defined].objects)})`)
+        assert.equal(states[defined].texts[states[defined].objects.indexOf(fn)], 'Standardwert acc ●', `${view}: defaults: the row «Standardwert acc ●»`)
         if (view === 'Kasten') {
           assert.deepEqual(states[secondCall].header, [acc], `${view}: defaults: f(2)'s header acc=●[1] points to it`)
           assert.ok(states[secondCall].arrows >= 2, `${view}: defaults: an arrow from the header too (${states[secondCall].arrows})`)
@@ -3419,15 +3437,17 @@ try {
         const reads = states.flatMap((state) => state.readColors)
         assert.ok(reads.length > 0 && reads.every((color) => color === 'rgb(75, 85, 99)'), `${view}: closure: read arrows stay grey (${[...new Set(reads)]})`)
         }
-        // 7. P85: every object stays, the lists of "[i]" too, in the order
-        // they were made; only the current xs has an arrow from its row.
+        // 7. P86: the loop shows only the current xs; "[i]" and "xs + [i]"
+        // never, nor a "●" in front of them; the old list goes in the step
+        // xs is rebound.
         await showProgram(page, frame, objectPrograms.gone)
         states = await objectSteps(frame)
-        assert.ok(states.every((state, index) => index === 0 || state.objects.length >= states[index - 1].objects.length), `${view}: gone: no object goes`)
+        assert.ok(states.every((state) => state.objects.length <= 1), `${view}: loop: at most the current xs (${states.map((state) => state.objects.length)})`)
+        assert.ok(states.every((state) => !state.rows['g:xs']?.startsWith('object#') || state.objects.map((object) => object.key).join() === state.rows['g:xs']), `${view}: loop: the list shown is the current xs (${JSON.stringify(states.map((state) => [state.rows['g:xs'], state.objects.map((object) => object.key)]))})`)
+        assert.ok(states.every((state) => state.codeKeys.every((key) => state.objects.some((object) => object.key === key))), `${view}: loop: a "●" in the code only for a shown object`)
+        assert.ok(states.every((state) => state.marks === state.codeKeys.length + state.objects.reduce((count, object, index) => count + (state.texts[index].split('●').length - 1), 0)), `${view}: loop: no "●" without its object`)
         end = states.at(-1)
-        assert.deepEqual(end.texts, ['[]', '[0]', '[0]', '[1]', '[0, 1]', '[2]', '[0, 1, 2]', '[3]', '[0, 1, 2, 3]'], `${view}: gone: every list kept, in order`)
-        assert.equal(end.rows['g:xs'], end.objects.at(-1).key, `${view}: gone: the current xs is the last`)
-        assert.equal(Object.values(end.rows).filter((value) => value.startsWith('object#')).length, 1, `${view}: gone: one row points to a list`)
+        assert.deepEqual(end.texts, ['[0, 1, 2, 3]'], `${view}: loop: the last list`)
         await showProgram(page, frame, objectPrograms.kept)
         states = await objectSteps(frame)
         assert.equal(new Set(states.flatMap((state) => state.objects.map((object) => object.key))).size, 1, `${view}: kept: one list throughout`)
@@ -3441,6 +3461,78 @@ try {
   }
   await testCase('p83-objects', () => objectChecks('objects with arrows: the checks in «Kasten» and with trees', ['Kasten', 'Baum']))
   await testCase('p83-objects-ersetzung', () => objectChecks('objects with arrows: the checks in «Ersetzung»', ['Ersetzung']))
+  // P86: shown while a binder reaches it; defaults and classes as binders;
+  // the same objects in «Kasten» and «Ersetzung».
+  await testCase('p86-objects', async () => {
+    const label = 'objects while reachable: P86 checks 3, 5-8, 10'
+    const page = await openEmbed({}, '?features=visualize,tree&cap=900')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const frame = page.frameLocator('#embed')
+    try {
+      await showProgram(page, frame, objectPrograms.append)
+      await setObjects(frame, true)
+      const sets = {}
+      const setsOf = (states) => states.map((state) => JSON.stringify(state.objects.map(({ label }, index) => [label, state.texts[index]])))
+      for (const view of ['Kasten', 'Ersetzung']) {
+        await showView(frame, view)
+        // 3. The list [1] appears in the append's step, inside xs.
+        await showProgram(page, frame, objectPrograms.append)
+        let states = await objectSteps(frame)
+        sets[`${view}:append`] = setsOf(states)
+        assert.deepEqual(states.map((state) => state.objects.length), [0, 1, 2], `${view}: append: [], [xs], [xs, [1]]`)
+        assert.deepEqual(states.at(-1).texts, ['[0, ●]', '[1]'], `${view}: append: [1] inside xs`)
+        // 5. Shown while neu runs, gone after the return.
+        await showProgram(page, frame, objectPrograms.returned)
+        states = await objectSteps(frame)
+        sets[`${view}:returned`] = setsOf(states)
+        const inNeu = states.findIndex((state) => state.objects.length > 0)
+        assert.ok(inNeu > 0 && states[inNeu].texts.join() === '[1, 2]', `${view}: returned: shown in neu`)
+        assert.equal(states.at(-1).objects.length, 0, `${view}: returned: gone after the return`)
+        assert.ok((await frame.locator('.console').innerText()).includes('[1, 2]'), `${view}: returned: printed`)
+        // 6. «Klasse K» with items: ●, the output [1].
+        await showProgram(page, frame, objectPrograms.klass)
+        states = await objectSteps(frame)
+        sets[`${view}:klass`] = setsOf(states)
+        const end = states.at(-1)
+        const klass = end.objects.find((object) => object.label === 'Klasse K')
+        assert.ok(klass, `${view}: class: «Klasse K» (${end.objects.map((object) => object.label)})`)
+        assert.equal(end.texts[end.objects.indexOf(klass)], 'items: ●', `${view}: class: its row items: ●`)
+        assert.deepEqual(end.objects.find((object) => object.key === klass.values[0]).values, ['1'], `${view}: class: the list`)
+        assert.ok(states.findIndex((state) => state.objects.some((object) => object.label === 'Klasse K')) <= states.findIndex((state) => state.rows['g:K']), `${view}: class: from its definition`)
+        assert.ok((await frame.locator('.console').innerText()).includes('[1]'), `${view}: class: the output`)
+        // 7. A tuple's list.
+        await showProgram(page, frame, objectPrograms.tuple)
+        states = await objectSteps(frame)
+        sets[`${view}:tuple`] = setsOf(states)
+        assert.deepEqual(states.at(-1).texts, ['[1]'], `${view}: tuple: the list`)
+        assert.equal(states.at(-1).rowTexts.t, '(●, 2)', `${view}: tuple: t's row`)
+        // 8. Bound by real Python: shown from the binding.
+        await showProgram(page, frame, objectPrograms.match)
+        states = await objectSteps(frame)
+        sets[`${view}:match`] = setsOf(states)
+        const bound = states.findIndex((state) => state.rows['g:ziel'])
+        assert.ok(bound > 0 && states.slice(0, bound).every((state) => state.objects.length === 0) && states[bound].texts.join() === '[3, 4]', `${view}: match: from the binding`)
+        await showProgram(page, frame, objectPrograms.with)
+        states = await objectSteps(frame)
+        sets[`${view}:with`] = setsOf(states)
+        // (The footer has no row ort before a later step with the rows: a
+        // defect of «with … as» with the option off too, not P86's.)
+        assert.deepEqual(states.map((state) => state.objects.map((object) => object.label).join()), ['', '', '', 'Ort'], `${view}: with: the instance from the binding`)
+      }
+      // 10. The same objects in both views: every set «Ersetzung» shows,
+      // «Kasten» shows too, and they end alike.
+      for (const name of ['append', 'returned', 'klass', 'tuple', 'match', 'with']) {
+        const box = new Set(sets[`Kasten:${name}`])
+        assert.ok(sets[`Ersetzung:${name}`].every((set) => box.has(set)), `${name}: «Ersetzung» shows only what «Kasten» shows`)
+        assert.equal(sets[`Ersetzung:${name}`].at(-1), sets[`Kasten:${name}`].at(-1), `${name}: both end alike`)
+      }
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+    await page.close()
+  })
   await testCase('p85-function-object', async () => {
     // P85 check 7: «Funktion inc» opens the definition of inc, on hover; on
     // a touch screen a tap shows it, a second tap or a tap elsewhere hides it.

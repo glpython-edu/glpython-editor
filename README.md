@@ -326,29 +326,46 @@ embed. A program whose lines before its first statement include exactly
 starts with it ticked; the learner can still untick it. Changing it traces
 the program again (the request's `pointers`) and keeps the step.
 
-With it, lists, dicts, sets, instances of the program's own classes, cells
-and functions that keep cells (closures) are objects, drawn in a column
-«Objekte» right of the boxes, in the order they were made (the view scrolls
-sideways where both don't fit). Each is a small box with its kind on top
-(«Liste», «Dict», «Menge», the class, «Zelle», «Funktion `inc`» with a row
-«Merkt sich: `count` ●» per cell) and its content: a list, dict or set in
+With it, lists, dicts, sets, instances of the program's own classes, cells,
+functions that keep cells (closures) or have a default value that is one
+of these objects, and the program's classes with such a class attribute
+are objects, drawn in a column «Objekte» right of the boxes, in the order
+they came (the view scrolls sideways where both don't fit). Each is a small
+box with its kind on top («Liste», «Dict», «Menge», the class, «Zelle»,
+«Funktion `inc`» with a row «Standardwert `acc` ●» per such default and
+then «Merkt sich: `count` ●» per cell, «Klasse `K`» with a row `items: ●`
+per such attribute, no methods) and its content: a list, dict or set in
 Python's notation (`[1, ●, 'a']`, `{'a': 1}`, `set()`, wrapping after a
 comma), an instance as `attribute: value` rows, a cell its value; what a step
 changed has the mark of a changed value. Hovering over (or tapping) a
-«Funktion» object opens its definition. Wherever a value is an object, a
+«Funktion» object opens its definition (its name dotted). Wherever a value
+is an object the step shows, a
 variable's row (also in the footer, in an object, in a one-step call's box)
 shows `●` in its place, and an enclosing variable's row
 `x ●  aus outer_function` points to the cell; in the code and the trees the
 value stays readable with `●` in front, and only the current line's `●` and
-a call box's header (`acc=●[1]`) get an arrow. Dots and their arrows are
+a call box's header (`acc=●[1]`) get an arrow; a value whose object isn't
+shown in that step reads as without the option. An arrow from the code
+leaves its `●` straight up to an object higher up, down to one lower down,
+without crossing its line; one from the footer leaves it to the right and
+rises past the footer's other rows. Dots and their arrows are
 violet (`--glp-pointer`), the read and write arrows stay grey. Numbers,
 strings, tuples and other functions stay as they are.
 
-**Every object stays until the program ends (P85)**, in its place, even when
-nothing points to it any more (the lists of `xs = xs + [i]`, a temporary
-`[i]` too); this deliberately differs from CPython, which frees it, since
-the visualizer computes nothing about lifetimes. The column shows the first
-80 objects; a later one's `●` has no arrow.
+**An object is shown while a binder reaches it (P86)**: a global variable,
+a variable or parameter of a running call (the frames in a one-step call's
+box too), a cell, a function's default value or a class attribute,
+directly or through other objects (a tuple too). It is shown from the
+first step it is reachable in to the last, in between too, in the same
+place; when one goes, those below move up. The current expression is no
+binder: `[i]` and `xs + [i]` in `xs = xs + [i]` never show, so the loop
+shows one list, the current `xs`; a list a call returns and that is only
+printed goes with the call. What real Python binds (`match`, `with … as`, a
+class body, a comprehension, a `global` in a part it runs) counts from the
+first step recorded after it is written back. The rule follows only the references the arrows follow and
+nothing else (no `gc`, no reference counts): an object it shows is one
+Python still holds. The same objects in every view. The column shows at
+most 80 at a time; a row's `●` past them has no arrow.
 
 A list, dict, set or instance changed in place (`b.append(3)`, `xs[0] = 1`,
 in a call too) shows its new content in every row that shows it, in the
@@ -356,7 +373,9 @@ step it changes (footer, call boxes, a one-step call's frames), marked as a
 changed value - with the option off too.
 
 The runtime (`_glpython_set_pointers`) gives every object a key
-(`object#<n>`), notes on each step the objects that changed (`objects`),
+(`object#<n>`), notes for each step what its binders reach, and once the
+trace is recorded (`_glpython_finish_objects`) gives each step the objects
+that came, changed or went (`objects`, `null` for one that goes),
 which object a value is (`valueObject`, `annotateObject`, a parameter's
 fifth entry) and puts the keys in the rows; `withObjectMarks` adds the `●`
 to the texts, and the → chain keeps the trace as traced (`chainTrace`).
