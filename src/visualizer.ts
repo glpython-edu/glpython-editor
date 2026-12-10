@@ -335,7 +335,7 @@ export type FunctionValue = { name: string; definedIn: string | null; cells: Arr
 // text is an object's key ("object#3"), a function's key, a text with the
 // objects in it marked ("(1, \x00object#3\x00)") or a plain text. `more`:
 // how many items aren't shown.
-export type ObjectDescription = { kind: 'list' | 'dict' | 'set' | 'instance' | 'cell' | 'function'; label?: string; items: Array<[string | null, string]>; more?: number }
+export type ObjectDescription = { kind: 'list' | 'dict' | 'set' | 'instance' | 'cell' | 'function'; label?: string; items: Array<[string | null, string]>; more?: number; definition?: [string, number] }
 
 export function isObjectKey(text: string): boolean {
   return /^object#\d+$/.test(text)
@@ -1154,12 +1154,25 @@ export function globalDefinitionSource(
       if (node) { found = { path, node }; break }
     }
   }
-  const source = found ? sources[found.path] : undefined
-  if (!found || source === undefined || found.node.line === undefined) return null
-  const decorators = found.node.fields.decorator_list
-  const startLine = Math.min(found.node.line, ...(Array.isArray(decorators) ? decorators.map((item) => item.line ?? Infinity) : []))
-  const lines = source.split('\n').slice(startLine - 1, found.node.endLine ?? found.node.line)
-  return { path: found.path, text: lines.join('\n').replace(/\s+$/, '') }
+  return found ? definitionText(found.path, found.node, sources) : null
+}
+
+// A definition's text, its decorators included.
+function definitionText(path: string, node: AstNode, sources: Record<string, string>): { path: string; text: string } | null {
+  const source = sources[path]
+  if (source === undefined || node.line === undefined) return null
+  const decorators = node.fields.decorator_list
+  const startLine = Math.min(node.line, ...(Array.isArray(decorators) ? decorators.map((item) => item.line ?? Infinity) : []))
+  const lines = source.split('\n').slice(startLine - 1, node.endLine ?? node.line)
+  // A def inside a function, without the indent of its place.
+  const indent = Math.min(...lines.filter((line) => line.trim() !== '').map((line) => line.length - line.trimStart().length))
+  return { path, text: lines.map((line) => line.slice(Math.min(indent, line.length - line.trimStart().length))).join('\n').replace(/\s+$/, '') }
+}
+
+// The definition of the `def` at a node (a «Funktion f» object's, P85).
+export function definitionSourceAt(path: string, nodeId: number, nodeIndexByFile: Map<string, Map<number, AstNode>>, sources: Record<string, string>): { path: string; text: string } | null {
+  const node = nodeIndexByFile.get(path)?.get(nodeId)
+  return node && DEFINITION_TYPES.has(node.type) ? definitionText(path, node, sources) : null
 }
 
 // The texts the evaluation chain export needs, see buildEvaluationChain.

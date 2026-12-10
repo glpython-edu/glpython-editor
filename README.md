@@ -331,17 +331,29 @@ and functions that keep cells (closures) are objects, drawn in a column
 «Objekte» right of the boxes, in the order they were made (the view scrolls
 sideways where both don't fit). Each is a small box with its kind on top
 («Liste», «Dict», «Menge», the class, «Zelle», «Funktion `inc`» with a row
-«Merkt sich: `count` ●» per cell) and its content; what a step changed has
-the mark of a changed value. Wherever a value is an object, a variable's row
-(also in the footer, in an object, in a one-step call's box) shows `●` in its
-place, and an enclosing variable's row `x ●  aus outer_function` points to the
-cell; in the code and the trees the value stays readable with `●` in front,
-and only the current line's `●` gets an arrow. Numbers, strings, tuples and
-other functions stay as they are. An object nothing shown leads to any more
-(from the globals, the open calls' variables, the values the current
-expressions still show, other objects) disappears in the next step; a
-mutable default argument's list is therefore not shown between the calls,
-and comes back as the same object.
+«Merkt sich: `count` ●» per cell) and its content: a list, dict or set in
+Python's notation (`[1, ●, 'a']`, `{'a': 1}`, `set()`, wrapping after a
+comma), an instance as `attribute: value` rows, a cell its value; what a step
+changed has the mark of a changed value. Hovering over (or tapping) a
+«Funktion» object opens its definition. Wherever a value is an object, a
+variable's row (also in the footer, in an object, in a one-step call's box)
+shows `●` in its place, and an enclosing variable's row
+`x ●  aus outer_function` points to the cell; in the code and the trees the
+value stays readable with `●` in front, and only the current line's `●` and
+a call box's header (`acc=●[1]`) get an arrow. Dots and their arrows are
+violet (`--glp-pointer`), the read and write arrows stay grey. Numbers,
+strings, tuples and other functions stay as they are.
+
+**Every object stays until the program ends (P85)**, in its place, even when
+nothing points to it any more (the lists of `xs = xs + [i]`, a temporary
+`[i]` too); this deliberately differs from CPython, which frees it, since
+the visualizer computes nothing about lifetimes. The column shows the first
+80 objects; a later one's `●` has no arrow.
+
+A list, dict, set or instance changed in place (`b.append(3)`, `xs[0] = 1`,
+in a call too) shows its new content in every row that shows it, in the
+step it changes (footer, call boxes, a one-step call's frames), marked as a
+changed value - with the option off too.
 
 The runtime (`_glpython_set_pointers`) gives every object a key
 (`object#<n>`), notes on each step the objects that changed (`objects`),
@@ -887,6 +899,7 @@ and monospace fonts, no web fonts). A host can override any of them:
 | `--glp-border` | decorative borders and separator lines |
 | `--glp-border-control` | borders of controls, call boxes in box mode |
 | `--glp-text`, `--glp-text-muted` | text and code; line numbers, step counter, secondary info, connector lines |
+| `--glp-pointer` | the objects' `●` and their arrows (P85) |
 | `--glp-accent`, `--glp-on-accent` | active mode, scrubber, focus, primary button; text on it |
 | `--glp-current`, `--glp-current-outline` | current subexpression and new value, current line; next step (dashed) |
 | `--glp-error`, `--glp-error-bg` | errors, failing tests, «Erhalten · Erwartet» |
