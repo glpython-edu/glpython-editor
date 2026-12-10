@@ -172,6 +172,9 @@ export function treeModeSteps(trace: TraceStep[], modeSteps: TraceStep[], nodeIn
       returnNodeId: undefined,
       returnNames: undefined,
       conditionText: null,
+      // A change in place belongs to its own step, not to the tree's (P87).
+      writes: undefined,
+      writeNodeId: undefined,
       treePhase: phase,
     }
   }

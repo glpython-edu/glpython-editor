@@ -48,7 +48,7 @@ def trace(source, pointers):
         runtime["_glpython_set_pointers"](False)
 
 
-POINTER_FIELDS = ("objects", "valueObject", "annotateObject")
+POINTER_FIELDS = ("objects", "valueObject", "annotateObject", "writes", "writeNodeId")
 
 
 def objects_at(result, index):
@@ -229,6 +229,55 @@ result = trace(PROGRAMS["one step"], True)
 end = result["trace"][-1]
 expect("one step: the frames' list", [description["items"] for description in objects_at(result, len(result["trace"]) - 1).values()], [[["0", "1"]]])
 expect("one step: a frame's row", end["oneStep"]["frames"][0]["locals"]["xs"].startswith("object#"), True)
+
+# P87: an instance's class attributes, «aus Klasse K», as Python looks
+# them up; shadowed by its own; from a base class.
+result = trace(PROGRAMS["class"], True)
+objects = objects_at(result, len(result["trace"]) - 1)
+locals_ = {}
+for step in result["trace"]:
+    locals_.update(step["locals"] if step["frameId"] == 0 else {})
+klass = next(description for description in objects.values() if description["kind"] == "class")
+for name in ("k1", "k2"):
+    expect(f"class rows: {name}", objects[locals_[name]]["items"], [["items", klass["items"][0][1], "K"]])
+expect("class rows: the class's source", objects[locals_["k1"]].get("definition"), ["main.py", 2])
+shadow = "class K:\n    items = []\n    zaehler = 0\n\nk1 = K()\nk2 = K()\nk1.items = []\nk1.zaehler += 1\n"
+result = trace(shadow, True)
+objects = objects_at(result, len(result["trace"]) - 1)
+locals_ = {}
+for step in result["trace"]:
+    locals_.update(step["locals"])
+k1, k2 = objects[locals_["k1"]]["items"], objects[locals_["k2"]]["items"]
+expect("shadowing: k1's own", [(item[0], len(item)) for item in k1], [("items", 2), ("zaehler", 2)])
+expect("shadowing: k1's zaehler", k1[1][1], "1")
+expect("shadowing: k2 from K", [(item[0], item[1] if item[0] == "zaehler" else None, item[2]) for item in k2], [("items", None, "K"), ("zaehler", "0", "K")])
+expect("shadowing: two lists", k1[0][1] != k2[0][1], True)
+result = trace("class A:\n    items = []\n    def f(self):\n        return 1\n\nclass B(A):\n    pass\n\nb = B()\n", True)
+objects = objects_at(result, len(result["trace"]) - 1)
+b = objects[result["trace"][-1]["locals"]["b"]]
+expect("inheritance: from A, no method", [(item[0], item[2]) for item in b["items"]], [("items", "A")])
+
+# P87: write arrows: the objects a step changed in place, and where.
+def writes_of(source):
+    result = trace(source, True)
+    return result, [(step["line"], step.get("writes"), step.get("writeNodeId")) for step in result["trace"] if step.get("writes")]
+result, writes = writes_of("xs = [0, 0]\nd = {}\nclass P:\n    pass\nk = P()\nxs.append(1)\nxs[0] = 1\nxs += [1]\ndel xs[0]\nd['a'] = 1\nk.n = 1\nxs.count(0)\nlen(xs)\nprint(xs)\n")
+expect("writes: the lines", [line for line, _, _ in writes], [6, 7, 8, 9, 10, 11])
+expect("writes: one object each", [len(keys) for _, keys, _ in writes], [1] * 6)
+expect("writes: the output", result["output"], "[0, 1, 1]\n")
+result, writes = writes_of(PROGRAMS["grid"])
+objects = objects_at(result, len(result["trace"]) - 1)
+gitter = next(step["locals"]["gitter"] for step in result["trace"] if step["locals"].get("gitter"))
+expect("writes: nested, the inner list only", [keys for _, keys, _ in writes], [[objects[gitter]["items"][0][1]]])
+result, writes = writes_of("# Visualizer: in einem Schritt\ndef anhaengen(xs):\n    xs.append(0)\n\nzahlen = [4, 5]\nanhaengen(zahlen)\n")
+call = next(step for step in result["trace"] if step["line"] == 6 and step.get("writes"))
+expect("writes: from the one-step call", call["writeNodeId"], call["nodeId"])
+result, writes = writes_of(PROGRAMS["defaults"])
+expect("writes: the default's list in both calls", [(line, keys) for line, keys, _ in writes], [(2, ["object#1"]), (2, ["object#1"])])
+result, writes = writes_of(PROGRAMS["gone"])
+expect("writes: none for a new list", writes, [])
+plain = trace(PROGRAMS["defaults"], False)
+expect("writes: nothing without the option", [step for step in plain["trace"] if "writes" in step or "writeNodeId" in step], [])
 
 if failures:
     print("\n".join(failures))

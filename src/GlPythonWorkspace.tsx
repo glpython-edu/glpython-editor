@@ -93,6 +93,8 @@ type CoreStrings = {
   // P86: «Klasse {name}» and a function's «Standardwert» row.
   visualizerObjectClass?: string
   visualizerObjectDefault?: string
+  // P87: an instance's row of a class attribute, «aus Klasse K».
+  visualizerFromClass?: (name: string) => string
   visualizerStepByStep?: string
   // The opened box of a call evaluated in one step (P77): the heading of
   // what it did (the course's «Wirkung») and the label above what it printed.
@@ -502,6 +504,9 @@ function buildLineSegments(
   // The same box-drawing is reused for the failing node at an 'error' step
   // (which has no next step), just with its own class.
   nextStepClassName = 'visual-next-step',
+  // Where the current step changed an object in place (P87): marked with
+  // `visual-write-source` (no look of its own), where its write arrow starts.
+  writeRanges: Array<{ start: number; end: number }> = [],
 ): LineSegment[] {
   const lineEnd = lineStart + line.length
   // A child's own call-site range replaces its text wholesale, so any
@@ -592,21 +597,36 @@ function buildLineSegments(
     grouped.push({ ...mark })
   }
 
+  const write = writeRanges.map((r) => ({ start: Math.max(r.start, lineStart) - lineStart, end: Math.min(r.end, lineEnd) - lineStart })).find((r) => r.start < r.end)
+  const writes = (start: number, end: number) => write !== undefined && write.start < end && start < write.end
+  const withWrite = (className: string | undefined) => className ? `${className} visual-write-source` : 'visual-write-source'
   const segments: LineSegment[] = []
+  // Plain text is split where the write range starts and ends; a value or
+  // a marked run is marked whole.
+  const pushText = (start: number, end: number, className?: string, annotationNodeId?: number) => {
+    if (!write || !writes(start, end)) { segments.push({ kind: 'text', text: line.slice(start, end), className, annotationNodeId }); return }
+    if (className) { segments.push({ kind: 'text', text: line.slice(start, end), className: withWrite(className), annotationNodeId }); return }
+    const from = Math.max(start, write.start)
+    const to = Math.min(end, write.end)
+    if (from > start) segments.push({ kind: 'text', text: line.slice(start, from) })
+    segments.push({ kind: 'text', text: line.slice(from, to), className: 'visual-write-source' })
+    if (end > to) segments.push({ kind: 'text', text: line.slice(to, end) })
+  }
   let cursor2 = 0
   for (const mark of grouped) {
-    if (mark.start > cursor2) segments.push({ kind: 'text', text: line.slice(cursor2, mark.start) })
+    if (mark.start > cursor2) pushText(cursor2, mark.start)
     if (mark.child) {
       if (!mark.continued) segments.push({ kind: 'child', frame: mark.frame ?? null })
     } else if (mark.parts) {
-      segments.push({ kind: 'group', className: nextStepClassName, parts: mark.parts.map((p) => ({ text: line.slice(p.start, p.end), className: p.className, annotationNodeId: p.annotationNodeId })) })
+      segments.push({ kind: 'group', className: nextStepClassName, parts: mark.parts.map((p) => ({ text: line.slice(p.start, p.end), className: writes(p.start, p.end) ? withWrite(p.className) : p.className, annotationNodeId: p.annotationNodeId })) })
     } else {
       const className = mark.nextStep ? (mark.className ? `${mark.className} ${nextStepClassName}` : nextStepClassName) : mark.className
-      segments.push({ kind: 'text', text: line.slice(mark.start, mark.end), className, annotationNodeId: mark.annotationNodeId })
+      pushText(mark.start, mark.end, className, mark.annotationNodeId)
     }
     cursor2 = mark.end
   }
-  if (cursor2 < line.length || segments.length === 0) segments.push({ kind: 'text', text: line.slice(cursor2) })
+  if (cursor2 < line.length) pushText(cursor2, line.length)
+  else if (segments.length === 0) segments.push({ kind: 'text', text: '' })
   return segments
 }
 
@@ -617,6 +637,8 @@ function buildLineSegments(
 // their own dedicated color instead (see the `className` branch below) and
 // are never re-tokenized.
 function TextSegment({ segment, monaco, functionKey, peekKey, objectKey }: { segment: Extract<LineSegment, { kind: 'text' }>; monaco: Monaco | null; functionKey?: string; peekKey?: string; objectKey?: string }) {
+  // Plain code where a change in place starts (P87): its colours kept.
+  if (segment.className === 'visual-write-source' && monaco) return <span className="visual-write-source">{tokenizePythonFragment(monaco, segment.text).map((run, index) => <span key={index} className={run.className}>{run.text}</span>)}</span>
   if (segment.className || !monaco || segment.text === '') return <ValueText text={segment.text} className={segment.className} annotationNodeId={segment.annotationNodeId} functionKey={functionKey} peekKey={peekKey} objectKey={objectKey} />
   const runs = tokenizePythonFragment(monaco, segment.text)
   return <>{runs.map((run, index) => <span key={index} className={run.className}>{run.text}</span>)}</>
@@ -763,7 +785,7 @@ const ObjectDefinitionContext = createContext<ObjectDefinitionAccess | null>(nul
 // a cell and a function keep their rows. What the step changed in an
 // object (an element, an entry, a cell's value) has the mark of a changed
 // value, as a variable's row.
-function ObjectsColumn({ objects, previous, step, valueKindLabels, t }: { objects: Array<[string, ObjectDescription]>; previous: Map<string, ObjectDescription> | null; step: number; valueKindLabels: Record<string, string>; t: CoreStrings }) {
+function ObjectsColumn({ objects, previous, step, writes, valueKindLabels, t }: { objects: Array<[string, ObjectDescription]>; previous: Map<string, ObjectDescription> | null; step: number; writes?: string[]; valueKindLabels: Record<string, string>; t: CoreStrings }) {
   const kinds = t.visualizerObjectKinds ?? { list: 'List', dict: 'Dict', set: 'Set', cell: 'Cell' }
   const definitions = useContext(ObjectDefinitionContext)
   return (
@@ -782,28 +804,32 @@ function ObjectsColumn({ objects, previous, step, valueKindLabels, t }: { object
         }
         // "[1, 2, …]": each element with its comma, a line breaks only
         // after one.
-        const sequence = (open: string, close: string, empty: string, part: (item: [string | null, string], position: number) => ReactNode) => {
+        const sequence = (open: string, close: string, empty: string, part: (item: ObjectDescription["items"][number], position: number) => ReactNode) => {
           if (object.items.length === 0 && !object.more) return <div className="visualizer-object-sequence">{empty}</div>
           const last = object.items.length - 1
           return <div className="visualizer-object-sequence">{object.items.map((item, position) => <Fragment key={position}>{position > 0 && ' '}<span className="visualizer-object-element">{position === 0 && open}{part(item, position)}{position < last || object.more ? ',' : close}</span></Fragment>)}{object.more ? <>{' '}<span className="visualizer-object-element"><span className="visualizer-object-more">{'…'}</span>{close}</span></> : null}</div>
         }
         // A function's name dotted like every value that opens a box (P86).
-        const label = object.kind === 'instance' ? object.label ?? '' : object.kind === 'function'
+        // An instance's class dotted when it opens the class's source (P87).
+        const label = object.kind === 'instance' ? (object.definition && definitions ? <span className="visual-value-more-text">{object.label ?? ''}</span> : object.label ?? '') : object.kind === 'function'
           ? fillTemplate(t.visualizerObjectFunction ?? 'Function {name}', { name: <code className={`visualizer-function-code${object.definition && definitions ? ' visual-value-more-text' : ''}`}>{object.label}</code> })
           : object.kind === 'class' ? fillTemplate(t.visualizerObjectClass ?? 'Class {name}', { name: <code className="visualizer-function-code">{object.label}</code> })
           : kinds[object.kind]
-        const definition = object.kind === 'function' && object.definition && definitions ? object.definition : null
+        const definition = (object.kind === 'function' || object.kind === 'instance') && object.definition && definitions ? object.definition : null
         const peekKey = `object:${key}`
         const opens = definition && definitions ? { ...definitions.handlers(peekKey, { path: definition[0], nodeId: definition[1] }, true), tabIndex: 0, 'data-object-definition': '', 'aria-describedby': definitions.openKey === peekKey ? definitions.id : undefined } : {}
         return (
           <div className="visualizer-object" role="listitem" key={key} data-object-key={key} {...opens}>
             <div className="visualizer-object-label">{label}</div>
+            {/* Changed in place in this step (P87): the mark of a changed value. */}
+            <div className={`visualizer-object-content${writes?.includes(key) ? ' visualizer-object-written' : ''}`} key={writes?.includes(key) ? `written:${step}` : 'content'}>
             {object.kind === 'list' ? sequence('[', ']', '[]', ([, text], position) => value(position, null, text))
               : object.kind === 'set' ? sequence('{', '}', 'set()', ([, text], position) => value(position, null, text))
               : object.kind === 'dict' ? sequence('{', '}', '{}', ([name, text], position) => <>{name === null ? null : <PointerText text={name} valueKindLabels={valueKindLabels} peekKey={`object:${key}:key:${position}`} />}{': '}{value(position, name, text)}</>)
               : object.kind === 'cell' ? <div className="visualizer-object-rows">{object.items.map(([, text], position) => <div className="visualizer-object-row" key={position}>{value(position, null, text)}</div>)}</div>
               : object.kind === 'function' ? <div className="visualizer-object-rows">{object.items.map(([name, text], position) => <div className="visualizer-object-row" key={position}><span className="visualizer-object-keeps">{position < (object.defaults ?? 0) ? t.visualizerObjectDefault ?? 'Default' : t.visualizerObjectKeeps ?? 'Remembers:'}</span> <code className="locals-name">{name}</code> {value(position, name, text)}</div>)}</div>
-              : <div className="visualizer-object-rows">{object.items.map(([name, text], position) => <div className="visualizer-object-row" key={position}><span className="locals-name">{name}</span>: {value(position, name, text)}</div>)}{object.more ? <span className="visualizer-object-more">{'…'}</span> : null}</div>}
+              : <div className="visualizer-object-rows">{object.items.map(([name, text, origin], position) => <div className="visualizer-object-row" key={position}><span className="locals-name">{name}</span>: {value(position, name, text)}{origin ? <>{' '}<span className="locals-from">{t.visualizerFromClass?.(origin) ?? `from class ${origin}`}</span></> : null}</div>)}{object.more ? <span className="visualizer-object-more">{'…'}</span> : null}</div>}
+            </div>
           </div>
         )
       })}
@@ -919,14 +945,22 @@ function FrameObjectArrows({ frameRef }: { frameRef: { current: HTMLDivElement |
 // The module's frame and, right of it, the objects (P83).
 // The element as state: the arrows' effect runs before a parent's ref is
 // set, and a step image's copy (P68) isn't drawn again to catch up.
-function WithObjects({ frame, column }: { frame: ReactNode; column: ReactNode }) {
+function WithObjects({ frame, column, write }: { frame: ReactNode; column: ReactNode; write?: WriteSource }) {
   const [layout, setLayout] = useState<HTMLDivElement | null>(null)
-  return <div className="visualizer-with-objects" ref={setLayout}>{frame}{column}<ObjectArrows layout={layout} /></div>
+  return <div className="visualizer-with-objects" ref={setLayout}>{frame}{column}<ObjectArrows layout={layout} write={write} /></div>
 }
 
-function ObjectArrows({ layout }: { layout: HTMLDivElement | null }) {
+// A change in place (P87): the objects the step changed and where in its
+// statement (a tree's node "frame id:node id", else the code marked
+// `visual-write-source`).
+type WriteSource = { keys: string[]; treeKey: string }
+
+function ObjectArrows({ layout, write }: { layout: HTMLDivElement | null; write?: WriteSource }) {
   const markerId = `glp-object-arrowhead-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`
+  const writeMarkerId = `${markerId}-write`
   const [paths, setPaths] = useState<string[]>([])
+  const [writePaths, setWritePaths] = useState<string[]>([])
+  const writePathsRef = useRef<string[]>([])
   // Their colour on the paths themselves: a step image's copy (P68) keeps
   // no style sheet.
   const [color, setColor] = useState('')
@@ -985,7 +1019,33 @@ function ObjectArrows({ layout }: { layout: HTMLDivElement | null }) {
           next.push(`M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`)
         }
       }
-      const changed = next.length !== pathsRef.current.length || next.some((path, index) => path !== pathsRef.current[index])
+      // The grey write arrows (P87): from where the statement changed the
+      // object to its box, leaving on the side that faces it.
+      const writes: string[] = []
+      const sources = write ? [...layout.querySelectorAll<HTMLElement>(`[data-tree-key="${CSS.escape(write.treeKey)}"]`)] : []
+      if (write && sources.length === 0) sources.push(...layout.querySelectorAll<HTMLElement>('.visual-write-source'))
+      if (write && sources.length > 0) {
+        const boxes = sources.map((source) => { const at = canvasOffset(source, layout); return { left: at.left, top: at.top, right: at.left + source.offsetWidth, bottom: at.top + source.offsetHeight } })
+        const left = Math.min(...boxes.map((box) => box.left))
+        const right = Math.max(...boxes.map((box) => box.right))
+        const top = Math.min(...boxes.map((box) => box.top))
+        const bottom = Math.max(...boxes.map((box) => box.bottom))
+        for (const key of write.keys) {
+          const target = layout.querySelector<HTMLElement>(`.visualizer-object[data-object-key="${CSS.escape(key)}"]`)
+          if (!target) continue
+          const to = canvasOffset(target, layout)
+          const dir = to.left + target.offsetWidth / 2 >= (left + right) / 2 ? 1 : -1
+          const x1 = dir === 1 ? right : left
+          const y1 = (top + bottom) / 2
+          const x2 = dir === 1 ? to.left : to.left + target.offsetWidth
+          const y2 = to.top + Math.min(11, target.offsetHeight / 2)
+          const dx = Math.max(Math.abs(x2 - x1) * 0.5, 40)
+          writes.push(`M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx * dir).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx * dir).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`)
+        }
+      }
+      const writesChanged = writes.length !== writePathsRef.current.length || writes.some((path, index) => path !== writePathsRef.current[index])
+      if (writesChanged) { writePathsRef.current = writes; setWritePaths(writes) }
+      const changed = writesChanged || next.length !== pathsRef.current.length || next.some((path, index) => path !== pathsRef.current[index])
       if (changed) { pathsRef.current = next; setPaths(next) }
       const pointer = getComputedStyle(layout).getPropertyValue('--glp-pointer').trim()
       if (pointer !== colorRef.current) { colorRef.current = pointer; setColor(pointer) }
@@ -1014,13 +1074,17 @@ function ObjectArrows({ layout }: { layout: HTMLDivElement | null }) {
       view?.removeEventListener('scroll', settle)
     }
   })
-  if (paths.length === 0) return null
-  return (
-    <svg className="visualizer-connectors visualizer-object-arrows" aria-hidden="true" opacity={0.55}>
+  if (paths.length === 0 && writePaths.length === 0) return null
+  return (<>
+    {writePaths.length > 0 && <svg className="visualizer-connectors visualizer-write-arrows" aria-hidden="true">
+      <defs><marker id={writeMarkerId} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>
+      {writePaths.map((d, index) => <path key={index} d={d} markerEnd={`url(#${writeMarkerId})`} />)}
+    </svg>}
+    {paths.length > 0 && <svg className="visualizer-connectors visualizer-object-arrows" aria-hidden="true" opacity={0.55}>
       <defs><marker id={markerId} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill={color || undefined} stroke="none" /></marker></defs>
       {paths.map((d, index) => <path key={index} d={d} markerEnd={`url(#${markerId})`} fill="none" stroke={color || undefined} strokeWidth={1.5} />)}
-    </svg>
-  )
+    </svg>}
+  </>)
 }
 
 // A text with {name} placeholders, each replaced by a node.
@@ -1683,6 +1747,17 @@ function Frame(props: FrameProps) {
       })()
     : []
 
+  // The current step's change in place (P87), with objects only.
+  const writeRanges = objectView && currentStep?.writes?.length && currentStep.writeNodeId !== undefined && currentStep.frameId === frameId && currentStep.path === path
+    ? (() => {
+        const writeNode = nodeIndex.get(currentStep.writeNodeId!)
+        if (!writeNode) return []
+        const range = locateNodeRenderedRange(lineOffsets, nodeIndex, substitutions, annotations, writeNode, false, substitutionContext)
+        if (!range) return []
+        return [{ start: range.start - clipStart, end: range.end - clipStart }]
+      })()
+    : []
+
   const isErrorFrame = errorStep !== null && errorStep.frameId === frameId && errorStep.path === path
   const errorRanges = isErrorFrame
     ? (() => {
@@ -1806,8 +1881,8 @@ function Frame(props: FrameProps) {
     <TextSegment key={segmentIndex} segment={segment} monaco={monaco} functionKey={functionAt(segment.className, segment.annotationNodeId)} peekKey={`${frameId}:${segment.annotationNodeId}`} objectKey={objectAt(segment.annotationNodeId)} />
   ))
   const lineSegments = (line: string, lineStart: number) => errorRanges.length > 0
-    ? buildLineSegments(line, lineStart, rendered.highlights, annotationHighlights, childRanges, errorRanges, 'visual-error-node')
-    : buildLineSegments(line, lineStart, rendered.highlights, annotationHighlights, childRanges, nextStepRanges)
+    ? buildLineSegments(line, lineStart, rendered.highlights, annotationHighlights, childRanges, errorRanges, 'visual-error-node', writeRanges)
+    : buildLineSegments(line, lineStart, rendered.highlights, annotationHighlights, childRanges, nextStepRanges, 'visual-next-step', writeRanges)
 
   if (scope.kind === 'inline') {
     // Parentheses only while the expression hasn't become a single value yet.
@@ -3213,7 +3288,7 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
     const upto = view.currentStep?.step ?? -1
     const objects = objectsUpTo(globalsTrace, upto)
     const previous = view.previousStepNumber === null ? null : new Map(objectsUpTo(globalsTrace, view.previousStepNumber))
-    return <ShownObjectsContext.Provider value={new Set(objects.map(([key]) => key))}><WithObjects frame={frame} column={objects.length > 0 ? <ObjectsColumn objects={objects} previous={previous} step={upto} valueKindLabels={valueKindLabels} t={t} /> : null} /></ShownObjectsContext.Provider>
+    return <ShownObjectsContext.Provider value={new Set(objects.map(([key]) => key))}><WithObjects write={view.currentStep?.writes?.length && view.currentStep.writeNodeId !== undefined ? { keys: view.currentStep.writes, treeKey: `${view.currentStep.frameId}:${view.currentStep.writeNodeId}` } : undefined} frame={frame} column={objects.length > 0 ? <ObjectsColumn objects={objects} previous={previous} step={upto} writes={view.currentStep?.writes} valueKindLabels={valueKindLabels} t={t} /> : null} /></ShownObjectsContext.Provider>
   }
   // What a call evaluated in one step did inside (P76): the boxes of its
   // calls at the moment of the error, one inside the other, as «Kasten»
