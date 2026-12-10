@@ -37,6 +37,14 @@ _GLPYTHON_BINOPS = {
   ast.Mod: _op.mod, ast.Pow: _op.pow, ast.LShift: _op.lshift, ast.RShift: _op.rshift,
   ast.BitOr: _op.or_, ast.BitXor: _op.xor, ast.BitAnd: _op.and_, ast.MatMult: _op.matmul,
 }
+# An augmented assignment as Python does it (P87): in place where the
+# value can ("xs += [1]" changes the list), with Python's own messages
+# ("for +=").
+_GLPYTHON_INPLACE_OPS = {
+  ast.Add: _op.iadd, ast.Sub: _op.isub, ast.Mult: _op.imul, ast.Div: _op.itruediv, ast.FloorDiv: _op.ifloordiv,
+  ast.Mod: _op.imod, ast.Pow: _op.ipow, ast.LShift: _op.ilshift, ast.RShift: _op.irshift,
+  ast.BitOr: _op.ior, ast.BitXor: _op.ixor, ast.BitAnd: _op.iand, ast.MatMult: _op.imatmul,
+}
 _GLPYTHON_COMPARE_OPS = {
   ast.Eq: _op.eq, ast.NotEq: _op.ne, ast.Lt: _op.lt, ast.LtE: _op.le, ast.Gt: _op.gt, ast.GtE: _op.ge,
   ast.Is: _op.is_, ast.IsNot: _op.is_not,
@@ -391,6 +399,9 @@ _GLPYTHON_MAX_OBJECTS = 80
 # How many objects a step's walk from the binders follows at most.
 _GLPYTHON_REACH_LIMIT = 4 * _GLPYTHON_MAX_OBJECTS
 _glpython_own_classes = {}
+# Where the program's classes are defined (P87): {id: (class, [path, node
+# id of its "class"])}, for the box an instance opens.
+_glpython_class_defs = {}
 # At the error step: the scopes open where the error happened, and those of
 # the frames of a call in one step that failed ((scopes, extra)).
 _glpython_error_roots = None
@@ -456,6 +467,34 @@ def _glpython_class_attributes(cls):
     return []
   return [(name, item) for name, item in attributes if isinstance(name, str) and _glpython_visible_name(name) and _glpython_is_held(item)]
 
+# The class attributes an instance reaches through its class and doesn't
+# shadow (P87), as Python looks them up: [(name, value, the class it is
+# found in)], in the order of the classes' __dict__s along the MRO; not
+# functions, methods or names starting with "__".
+_GLPYTHON_METHOD_TYPES = (_glpython_types.FunctionType, _glpython_types.BuiltinFunctionType, staticmethod, classmethod, property)
+
+def _glpython_class_rows(value):
+  own = getattr(value, "__dict__", None)
+  seen = set(own) if isinstance(own, dict) else set()
+  rows = []
+  for klass in type(value).__mro__:
+    if klass is object or not _glpython_is_own_class(klass):
+      continue
+    try:
+      attributes = list(vars(klass).items())
+    except TypeError:
+      continue
+    for name, item in attributes:
+      if not isinstance(name, str) or name.startswith("__") or name in seen:
+        continue
+      seen.add(name)
+      if isinstance(item, _GLPYTHON_METHOD_TYPES) or isinstance(item, _GlpythonFunction):
+        continue
+      rows.append((name, item, klass.__name__))
+      if len(rows) >= _GLPYTHON_OBJECT_ITEMS:
+        return rows
+  return rows
+
 def _glpython_object_kind(value):
   if isinstance(value, _glpython_types.CellType):
     return "cell"
@@ -483,7 +522,8 @@ def _glpython_object_children(value, kind):
     return list(itertools.islice(value, _GLPYTHON_OBJECT_ITEMS))
   if kind == "instance":
     attributes = getattr(value, "__dict__", None)
-    return list(itertools.islice(attributes.values(), _GLPYTHON_OBJECT_ITEMS)) if isinstance(attributes, dict) else []
+    own = list(itertools.islice(attributes.values(), _GLPYTHON_OBJECT_ITEMS)) if isinstance(attributes, dict) else []
+    return own + [item for _, item, _ in _glpython_class_rows(value)]
   if kind == "function":
     return [item for _, item in _glpython_function_defaults(value)] + [cell for _, cell in _glpython_closure_cells(value)]
   if kind == "class":
@@ -553,6 +593,7 @@ def _glpython_object_description(value, kind):
   import itertools
   items = []
   size = None
+  inherited = []
   if kind == "list":
     items = [[str(index), _glpython_pointer_text(item)] for index, item in enumerate(value[:_GLPYTHON_OBJECT_ITEMS])]
     size = len(value)
@@ -567,6 +608,8 @@ def _glpython_object_description(value, kind):
     if isinstance(attributes, dict):
       items = [[str(name), _glpython_pointer_text(item)] for name, item in itertools.islice(attributes.items(), _GLPYTHON_OBJECT_ITEMS)]
       size = len(attributes)
+    # Its class attributes after its own (P87), «aus Klasse K».
+    inherited = [[name, _glpython_pointer_text(item), origin] for name, item, origin in _glpython_class_rows(value)]
   elif kind == "function":
     # «Standardwert acc ●» before «Merkt sich» (P86).
     defaults = [[name, _glpython_object_key(item)] for name, item in _glpython_function_defaults(value)]
@@ -581,6 +624,9 @@ def _glpython_object_description(value, kind):
   description = {"kind": kind, "items": items}
   if kind == "instance":
     description["label"] = type(value).__name__
+    known = _glpython_class_defs.get(id(type(value)))
+    if known is not None and known[0] is type(value):
+      description["definition"] = known[1]
   elif kind == "class":
     description["label"] = value.__name__
   elif kind == "function":
@@ -593,7 +639,14 @@ def _glpython_object_description(value, kind):
       description["defaults"] = len(defaults)
   if size is not None and size > len(items):
     description["more"] = size - len(items)
+  if kind == "instance" and inherited:
+    description["items"] = items + inherited
   return description
+
+# What an object holds itself, without the class attributes an instance
+# only reaches (P87): a change of it is a change in place.
+def _glpython_own_content(description):
+  return json.dumps({**description, "items": [item for item in description["items"] if len(item) == 2]})
 
 def _glpython_visible_name(name):
   return not (name.startswith("_glpython") or (name.startswith("__") and name.endswith("__")))
@@ -638,6 +691,7 @@ def _glpython_object_parts(item, kind):
   elif kind == "instance":
     attributes = getattr(item, "__dict__", None)
     parts = (len(attributes), *(part for pair in itertools.islice(attributes.items(), _GLPYTHON_OBJECT_ITEMS) for part in pair)) if isinstance(attributes, dict) else ()
+    parts = (*parts, *(part for row in _glpython_class_rows(item) for part in row))
   elif kind == "cell":
     try:
       parts = (item.cell_contents,)
@@ -675,6 +729,7 @@ def _glpython_attach_objects(entry, scopes=None, extra=()):
       reach.append((_glpython_object_key(item), item, kind))
     stack.extend(reversed(_glpython_object_children(item, kind)))
   changed = {}
+  writes = []
   for key, item, kind in reach:
     parts, stable = _glpython_object_parts(item, kind)
     shown = _glpython_objects_shown.get(key)
@@ -682,12 +737,18 @@ def _glpython_attach_objects(entry, scopes=None, extra=()):
       continue
     description = _glpython_object_description(item, kind)
     text = json.dumps(description)
+    own = _glpython_own_content(description)
     if shown is None or shown[1] != text:
       changed[key] = description
-    _glpython_objects_shown[key] = (parts, text, stable)
+    # Changed in place in this step (P87): what it holds itself differs.
+    if shown is not None and shown[3] != own:
+      writes.append(key)
+    _glpython_objects_shown[key] = (parts, text, stable, own)
   entry["_reach"] = [key for key, _, _ in reach]
   if changed:
     entry["_objectsRaw"] = changed
+  if writes:
+    entry["_writes"] = writes
 
 # P86: each object is shown from the first step it is reachable in to the
 # last, in between too; by first appearance (then as made: the parts before
@@ -718,6 +779,8 @@ def _glpython_finish_objects(steps):
     raw = entry.pop("_objectsRaw", None) or {}
     entry.pop("_reach", None)
     entry.pop("objects", None)
+    raw_writes = entry.pop("_writes", ())
+    write_node = entry.pop("_writeNode", None)
     latest.update(raw)
     if index in starting or index - 1 in ending:
       active.update(starting.get(index, ()))
@@ -735,6 +798,12 @@ def _glpython_finish_objects(steps):
         changed[key] = None
     if changed:
       entry["objects"] = changed
+    # The objects this step changed in place (P87), shown before and after,
+    # and where in the step's statement the change is made.
+    writes = [key for key in raw_writes if key in now_set and key in shown_set]
+    if writes and write_node is not None:
+      entry["writes"] = writes
+      entry["writeNodeId"] = write_node
     shown, shown_set = now, now_set
 
 # ---------------------------------------------------------------------------
@@ -1214,6 +1283,15 @@ def _glpython_record(node, kind, label, value_text=None, func_name="<module>", e
   # Fields only some kinds of step carry (see their call sites).
   if extra:
     entry.update(extra)
+  # Where a change in place starts (P87): the expression, or an
+  # assignment's, augmented assignment's or del's target.
+  if _glpython_pointers:
+    target = node
+    if isinstance(node, (ast.Assign, ast.Delete)) and node.targets:
+      target = node.targets[0]
+    elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+      target = node.target
+    entry["_writeNode"] = getattr(target, "_glpython_id", None)
   # Which object a value shown is (P83), and what the statement still shows.
   if _glpython_pointers and kind != "error":
     value = _glpython_pending_values.get(value_text, _GLPYTHON_EMPTY) if value_text is not None and kind != "branch" else _GLPYTHON_EMPTY
@@ -2286,7 +2364,7 @@ def _exec_assign(node, scope):
 def _exec_augassign(node, scope):
   current = _glpython_eval(node.target, scope) if not isinstance(node.target, ast.Name) else scope.get(node.target.id)
   right = _glpython_eval(node.value, scope)
-  op_func = _GLPYTHON_BINOPS.get(type(node.op))
+  op_func = _GLPYTHON_INPLACE_OPS.get(type(node.op))
   new_value = op_func(current, right) if op_func else _glpython_fallback_eval(ast.BinOp(left=ast.Constant(value=current), op=node.op, right=ast.Constant(value=right), lineno=node.lineno, col_offset=node.col_offset, end_lineno=node.end_lineno, end_col_offset=node.end_col_offset), scope)
   _glpython_assign_target(node.target, new_value, scope)
   symbol = _GLPYTHON_OP_SYMBOLS.get(type(node.op), "?")
@@ -2476,6 +2554,14 @@ def _exec_classdef(node, scope):
   # dedicated handler (interpreting the body statement-by-statement into a
   # constructed type()) is a natural future extension here.
   _glpython_fallback_exec(node, scope)
+  # Where it is defined, for the box its instances open (P87).
+  if _glpython_pointers:
+    try:
+      cls = scope.get(node.name)
+    except Exception:
+      cls = None
+    if isinstance(cls, type):
+      _glpython_class_defs[id(cls)] = (cls, [_glpython_current_path, node._glpython_id])
   _glpython_record(node, "exec", f"class {node.name}", None, _glpython_current_func(), _glpython_snapshot_locals(scope))
 
 def _exec_import(node, scope):
@@ -2596,10 +2682,28 @@ def _exec_match(node, scope):
 def _exec_global(node, scope):
   pass
 
+# "del" (P87): a name, an element, a slice, an attribute, as Python does
+# it, and a step of its own.
+def _glpython_delete_target(target, scope):
+  if isinstance(target, ast.Name):
+    scope.delete(target.id)
+  elif isinstance(target, (ast.Tuple, ast.List)):
+    for element in target.elts:
+      _glpython_delete_target(element, scope)
+  elif isinstance(target, ast.Attribute):
+    obj = _glpython_eval(target.value, scope)
+    delattr(obj, target.attr)
+  elif isinstance(target, ast.Subscript):
+    obj = _glpython_eval(target.value, scope)
+    index = _glpython_eval(target.slice, scope)
+    del obj[index]
+  else:
+    raise NotImplementedError(f"unsupported del target: {type(target).__name__}")
+
 def _exec_delete(node, scope):
   for target in node.targets:
-    if isinstance(target, ast.Name):
-      scope.delete(target.id)
+    _glpython_delete_target(target, scope)
+  _glpython_record(node, "exec", _glpython_node_source(node), None, _glpython_current_func(), _glpython_snapshot_locals(scope))
 
 _STMT_HANDLERS = {
   ast.Assign: _exec_assign,
@@ -3146,6 +3250,7 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
   _glpython_row_texts.clear()
   _glpython_pending_values.clear()
   _glpython_own_classes.clear()
+  _glpython_class_defs.clear()
   _glpython_defining_file = "/" + main_path
 
   if "/" not in sys.path:

@@ -367,6 +367,23 @@ nothing else (no `gc`, no reference counts): an object it shows is one
 Python still holds. The same objects in every view. The column shows at
 most 80 at a time; a row's `●` past them has no arrow.
 
+**Classes and changes in place (P87).** An instance of the program's class
+also shows each class attribute it reaches through its class and doesn't
+shadow (not functions, methods or `__` names), after its own rows, as
+`items: ●  aus Klasse K` (`aus Klasse Basis` for a base class's), its `●`
+pointing straight to the shared object; once the instance has its own
+attribute of that name, the row is its own. Hovering over (or tapping) an
+instance opens its class's source, the class name dotted. A step that
+changes a shown object in place (`xs.append(1)`, `xs[0] = 1`, `xs += [1]`,
+`del xs[0]`, `d['a'] = 1`, `k.n = 1`, a call in one step that does it) has a
+grey write arrow from where the current line makes the change (the call,
+the assignment's target) to the object's box, whose content has the mark
+of a changed value; reading it (`len(xs)`, `print(xs)`) has none. The
+runtime compares what each shown object holds itself before and after
+the step (`writes`, `writeNodeId`). An augmented assignment works in place
+as in Python, and `del` of an element, slice or attribute is a step of its
+own.
+
 A list, dict, set or instance changed in place (`b.append(3)`, `xs[0] = 1`,
 in a call too) shows its new content in every row that shows it, in the
 step it changes (footer, call boxes, a one-step call's frames), marked as a

@@ -72,6 +72,12 @@ def in_one_step(source):
 addresses = lambda text: re.sub(r"0x[0-9a-f]+", "0x", text or "")
 
 CASES = {
+    # P87: in place, as Python does it; "del" of an element, a slice, an attribute.
+    'augmented in place': 'xs = [1]\nys = xs\nxs += [2]\nprint(ys, ys is xs)\nt = (1,)\nu = t\nt += (2,)\nprint(u, t)\n',
+    'augmented message': 'x = 1\nx += "a"\n',
+    'del element': 'xs = [1, 2, 3, 4]\ndel xs[0]\ndel xs[1:]\nd = {"a": 1, "b": 2}\ndel d["a"]\nprint(xs, d)\n',
+    'del attribute': 'class P:\n    pass\np = P()\np.n = 1\ndel p.n\nprint(hasattr(p, "n"))\na, b = 1, 2\ndel a, b\nprint(1)\n',
+    'del missing': 'xs = [1]\ndel xs[5]\n',
     'method reads global changed after class': 'faktor = 2\nclass K:\n    def f(self, x):\n        return faktor * x\nfaktor = 3\nprint(K().f(4))\n',
     'method calls later function': 'class K:\n    def f(self):\n        return hilfe()\ndef hilfe():\n    return 7\nprint(K().f())\n',
     'global in method': 'n = 0\nclass K:\n    def inc(self):\n        global n\n        n += 1\nk = K()\nk.inc(); k.inc()\nprint(n)\n',

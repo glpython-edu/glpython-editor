@@ -79,6 +79,10 @@ export type TraceStep = {
   // loop variable's annotation; the objects the step shows that changed
   // since the step before ({key: its description, null once gone}).
   valueObject?: string
+  // P87: the objects this step changed in place (shown before and after),
+  // and the node of the step's statement the change is made at.
+  writes?: string[]
+  writeNodeId?: number
   annotateObject?: string
   objects?: Record<string, ObjectDescription | null>
   // The variables functions keep (their cells, P81) whose values this step
@@ -338,7 +342,9 @@ export type FunctionValue = { name: string; definedIn: string | null; cells: Arr
 // P86: a class with attributes that are objects (label: its name; `items`
 // those attributes), and a function's `defaults`: how many of its first
 // items are default values («Standardwert»), before the cells it keeps.
-export type ObjectDescription = { kind: 'list' | 'dict' | 'set' | 'instance' | 'cell' | 'function' | 'class'; label?: string; items: Array<[string | null, string]>; more?: number; definition?: [string, number]; defaults?: number }
+// P87: an instance's rows of class attributes have a third entry, the class
+// they come from; its `definition` is its class's.
+export type ObjectDescription = { kind: 'list' | 'dict' | 'set' | 'instance' | 'cell' | 'function' | 'class'; label?: string; items: Array<[string | null, string, string?]>; more?: number; definition?: [string, number]; defaults?: number }
 
 export function isObjectKey(text: string): boolean {
   return /^object#\d+$/.test(text)

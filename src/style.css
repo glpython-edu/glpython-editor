@@ -300,6 +300,7 @@
 .visualizer-animated .visual-current-line, .visualizer-animated .visual-executed-line, .visualizer-animated .visual-substituted-value, .visualizer-animated .visual-next-step, .visualizer-animated .visual-loop-annotation, .visualizer-animated .visual-param-annotation { transition: background-color .25s ease, color .25s ease, outline-color .25s ease; }
 .visualizer-animated .locals-value { transition: color .2s ease; }
 .visualizer-animated .locals-value:not(.locals-value-pending) { animation: visual-value-pop .5s ease; }
+.visualizer-animated .visualizer-object-written { animation: visual-value-pop .5s ease; }
 /* The one case where opening a frame-box isn't immediate: a user-defined
    call is always preceded, one step earlier, by its own call-pending step
    (its own "function" row, in whichever scope defines it, pointing an
@@ -576,6 +577,8 @@
 .visualizer-snapshot .visualizer-frame { flex: none; overflow: visible; }
 .visualizer-snapshot .visualizer-view { flex: none; overflow: visible; }
 .visualizer-snapshot *, .visualizer-snapshot *::before, .visualizer-snapshot *::after { animation: none !important; transition: none !important; }
+/* The write arrows of a change in place give the order away (P87). */
+.visualizer-snapshot .visualizer-write-arrows { display: none; }
 .visualizer-snapshot .visual-current-line, .visualizer-snapshot .visual-executed-line { background: none; }
 .visualizer-snapshot .visual-substituted-value { background: none; font-weight: inherit; }
 .visualizer-snapshot .frame-box--current > .frame-vars { position: static; background: none; }

@@ -3298,6 +3298,9 @@ try {
       header: [...canvas.querySelectorAll('.visual-param-annotation [data-object-ref]')].map((ref) => ref.dataset.objectRef),
       texts: [...canvas.querySelectorAll('.visualizer-object')].map((object) => object.querySelector('.visualizer-object-sequence, .visualizer-object-rows')?.innerText.replace(/\s+/g, ' ').trim() ?? ''),
       colors: [...new Set([...root.querySelectorAll('.visualizer-object-arrows > path, .visualizer-object-arrows--frame > path, .visualizer-object-arrows marker path, .visual-object-ref')].map((element) => { const style = getComputedStyle(element); return element.matches('.visual-object-ref') ? `dot ${style.color} ${style.opacity}` : element.closest('marker') ? `head ${style.fill}` : `arrow ${style.stroke} ${getComputedStyle(element.closest('svg')).opacity}` }))].sort(),
+      writeArrows: root.querySelectorAll('.visualizer-write-arrows > path').length,
+      written: [...canvas.querySelectorAll('.visualizer-object-written')].map((element) => element.closest('.visualizer-object').dataset.objectKey),
+      writeSource: [...canvas.querySelectorAll('.visual-write-source')].map((element) => element.innerText).join(''),
       readColors: [...new Set([...root.querySelectorAll('.visualizer-connectors:not(.visualizer-object-arrows):not(.visualizer-object-arrows--frame) > path')].map((path) => getComputedStyle(path).stroke))],
     })
   })
@@ -3561,6 +3564,139 @@ try {
           await object.tap()
           await box.waitFor({ timeout: 5000 })
           assert.equal(await box.innerText(), definition, 'tap: the definition of inc')
+          await object.tap()
+          await box.waitFor({ state: 'detached', timeout: 5000 })
+          await object.tap()
+          await box.waitFor({ timeout: 5000 })
+          await frame.locator('.visualizer-bar').tap({ position: { x: 5, y: 5 } })
+          await box.waitFor({ state: 'detached', timeout: 5000 })
+        }
+        await page.close()
+      }
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+  })
+  // P87: class attributes on instances, the class's source on hover, write
+  // arrows for changes in place.
+  const p87Programs = {
+    shadow: 'class K:\n    items = []\n    zaehler = 0\n\nk1 = K()\nk2 = K()\nk1.items = []\nk1.zaehler += 1\n',
+    inherit: 'class A:\n    items = []\n\nclass B(A):\n    pass\n\nb = B()\n',
+    writes: 'xs = [0, 0]\nd = {}\nclass P:\n    pass\nk = P()\nxs.append(1)\nxs[0] = 1\nxs += [1]\ndel xs[0]\nd["a"] = 1\nk.n = 1\nxs.count(0)\nlen(xs)\nprint(xs)\n',
+    oneStep: '# Visualizer: in einem Schritt\ndef anhaengen(xs):\n    xs.append(0)\n\nzahlen = [4, 5]\nanhaengen(zahlen)\nprint(zahlen)\n',
+  }
+  const p87Checks = async (label, views) => {
+    const page = await openEmbed({}, '?features=visualize,tree&cap=900')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const frame = page.frameLocator('#embed')
+    try {
+      await showProgram(page, frame, objectPrograms.klass)
+      await setObjects(frame, true)
+      const targets = {}
+      const textOf = (state, key) => state.texts[state.objects.findIndex((object) => object.key === key)]
+      for (const view of views) {
+        await showView(frame, view)
+        // 1. Both K's rows from the class, to its list; the append's arrow.
+        await showProgram(page, frame, objectPrograms.klass)
+        let states = await objectSteps(frame)
+        let end = states.at(-1)
+        const klass = end.objects.find((object) => object.label === 'Klasse K')
+        const list = klass.values[0]
+        for (const name of ['k1', 'k2']) {
+          assert.equal(textOf(end, end.rows[`g:${name}`]), 'items: ● aus Klasse K', `${view}: class: ${name}'s row`)
+          assert.deepEqual(end.objects.find((object) => object.key === end.rows[`g:${name}`]).values, [list], `${view}: class: ${name} points to K's list`)
+        }
+        const appended = states.filter((state) => state.writeArrows > 0)
+        // (With trees it starts at the call's node in the tree.)
+        assert.deepEqual(appended.map((state) => [state.writeArrows, state.written, view === 'Baum' ? '' : state.writeSource]), [[1, [list], view === 'Baum' ? '' : 'k1.items.append(1)']], `${view}: class: one write arrow, from k1.items.append(1) to the list`)
+        targets[`${view}:klass`] = states.map((state) => state.written.join())
+        // 2. Shadowing.
+        await showProgram(page, frame, p87Programs.shadow)
+        states = await objectSteps(frame)
+        end = states.at(-1)
+        assert.equal(textOf(end, end.rows['g:k1']), 'items: ● zaehler: 1', `${view}: shadowing: k1's own`)
+        assert.equal(textOf(end, end.rows['g:k2']), 'items: ● aus Klasse K zaehler: 0 aus Klasse K', `${view}: shadowing: k2 from K`)
+        targets[`${view}:shadow`] = states.map((state) => state.written.join())
+        // 3. Inheritance.
+        await showProgram(page, frame, p87Programs.inherit)
+        end = (await objectSteps(frame)).at(-1)
+        assert.equal(textOf(end, end.rows['g:b']), 'items: ● aus Klasse A', `${view}: inheritance`)
+        // 5. One write arrow for each change in place, none for reading.
+        await showProgram(page, frame, p87Programs.writes)
+        states = await objectSteps(frame)
+        const writing = states.filter((state) => state.writeArrows > 0)
+        assert.deepEqual(writing.map((state) => [state.writeArrows, state.written.length]), Array(6).fill([1, 1]), `${view}: writes: six steps with one arrow each (${JSON.stringify(writing.map((state) => state.writeSource))})`)
+        // (k in k.n reads as its value, as without P87.)
+        if (view !== 'Baum') assert.deepEqual(writing.map((state) => state.writeSource.replace(/^●<__main__\.P object at 0x[0-9a-f]+>/, 'k')), ['xs.append(1)', 'xs[0]', 'xs', 'xs[0]', 'd["a"]', 'k.n'], `${view}: writes: from the expressions`)
+        targets[`${view}:writes`] = states.map((state) => state.written.join())
+        // 6. Nested: the inner list only.
+        await showProgram(page, frame, objectPrograms.grid)
+        states = await objectSteps(frame)
+        end = states.at(-1)
+        const outer = end.objects.find((object) => object.key === end.rows['g:gitter'])
+        assert.deepEqual(states.filter((state) => state.writeArrows > 0).map((state) => state.written), [[outer.values[0]]], `${view}: nested: the inner list only`)
+        targets[`${view}:grid`] = states.map((state) => state.written.join())
+        // 7. A one-step call: from the call.
+        await showProgram(page, frame, p87Programs.oneStep)
+        states = await objectSteps(frame)
+        const call = states.filter((state) => state.writeArrows > 0)
+        assert.equal(call.length, 1, `${view}: one step: one arrow`)
+        // (The call is a whole statement: in its step it reads as its value.)
+        if (view !== 'Baum') assert.equal(call[0].writeSource, 'None', `${view}: one step: from the call`)
+        targets[`${view}:oneStep`] = states.map((state) => state.written.join())
+        // 8. The mutable default: in both calls.
+        await showProgram(page, frame, objectPrograms.defaults)
+        states = await objectSteps(frame)
+        const appends = states.filter((state) => state.writeArrows > 0)
+        assert.equal(appends.length, 2, `${view}: defaults: an arrow in both calls`)
+        assert.equal(new Set(appends.map((state) => state.written.join())).size, 1, `${view}: defaults: to the one list`)
+        targets[`${view}:defaults`] = states.map((state) => state.written.join())
+      }
+      // 9. The same targets in every view («Ersetzung» shows a subset of
+      // the steps).
+      if (views.includes('Ersetzung')) for (const name of ['klass', 'shadow', 'writes', 'grid', 'oneStep', 'defaults']) {
+        assert.deepEqual(targets[`Ersetzung:${name}`].filter(Boolean), targets[`Kasten:${name}`].filter(Boolean), `${name}: the same write targets in «Ersetzung»`)
+      }
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+    await page.close()
+  }
+  await testCase('p87-objects', () => p87Checks('objects with arrows: class rows, write arrows (P87), «Kasten» and «Ersetzung»', ['Kasten', 'Ersetzung']))
+  await testCase('p87-objects-trees', () => p87Checks('objects with arrows: class rows, write arrows (P87), with trees', ['Baum']))
+  await testCase('p87-instance-source', async () => {
+    // P87 check 4: an instance opens its class's source, on hover; on a
+    // touch screen a tap shows it, a second tap or a tap elsewhere hides it.
+    const label = 'objects with arrows: an instance opens its class'
+    try {
+      for (const touch of [false, true]) {
+        const page = touch
+          ? await openEmbed({}, '?features=visualize,tree&cap=900', 760, origin, { viewport: { width: 820, height: 1180 }, hasTouch: true, isMobile: true })
+          : await openEmbed({}, '?features=visualize,tree&cap=900')
+        await page.emulateMedia({ reducedMotion: 'reduce' })
+        const frame = page.frameLocator('#embed')
+        await showProgram(page, frame, objectPrograms.klass)
+        await showView(frame, 'Kasten')
+        await setObjects(frame, true)
+        await last(frame)
+        const object = frame.locator('.visualizer-object[data-object-definition]').filter({ hasText: /^K/ }).first()
+        assert.equal(await object.locator('.visualizer-object-label .visual-value-more-text').innerText(), 'K', 'the class name dotted')
+        const box = frame.locator('#glp-object-definition-peek')
+        const source = 'class K:\n    items = []'
+        if (!touch) {
+          await object.hover()
+          await box.waitFor({ timeout: 5000 })
+          assert.equal(await box.innerText(), source, `hover: the source of K: ${JSON.stringify(await box.innerText())}`)
+          await frame.locator('.visualizer-step-count').hover()
+          await box.waitFor({ state: 'detached', timeout: 5000 })
+        } else {
+          await object.tap()
+          await box.waitFor({ timeout: 5000 })
+          assert.equal(await box.innerText(), source, 'tap: the source of K')
           await object.tap()
           await box.waitFor({ state: 'detached', timeout: 5000 })
           await object.tap()

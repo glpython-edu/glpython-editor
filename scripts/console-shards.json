@@ -48,6 +48,9 @@
     "p85-function-object": 2,
     "p86-objects": 2,
     "p83-objects-steps-alike": 4,
-    "p83-objects-ersetzung": 3
+    "p83-objects-ersetzung": 3,
+    "p87-objects": 4,
+    "p87-instance-source": 3,
+    "p87-objects-trees": 1
   }
 }
