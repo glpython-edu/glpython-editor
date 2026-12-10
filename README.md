@@ -311,6 +311,45 @@ backwards, the slider, first/last, another view): the arrows of a call's
 arguments no longer wait for its box to grow when the box is already there. `npm run test:runtime`
 (`check-runtime-python.py`) compares the programs' output with CPython's.
 
+### Objects with arrows (P83)
+
+«⋯ Optionen» has the checkbox **Objekte mit Pfeilen zeigen**
+(`visualizerObjectsOption`), below «Ausdrücke als Bäume auswerten». It is off
+by default and kept like the trees option (`glpython-visualizer-objects`); it
+works in «Kasten» and «Ersetzung», with or without trees, in the IDE and the
+embed. A program whose lines before its first statement include exactly
+
+```python
+# Visualizer: Objekte mit Pfeilen
+```
+
+starts with it ticked; the learner can still untick it. Changing it traces
+the program again (the request's `pointers`) and keeps the step.
+
+With it, lists, dicts, sets, instances of the program's own classes, cells
+and functions that keep cells (closures) are objects, drawn in a column
+«Objekte» right of the boxes, in the order they were made (the view scrolls
+sideways where both don't fit). Each is a small box with its kind on top
+(«Liste», «Dict», «Menge», the class, «Zelle», «Funktion `inc`» with a row
+«Merkt sich: `count` ●» per cell) and its content; what a step changed has
+the mark of a changed value. Wherever a value is an object, a variable's row
+(also in the footer, in an object, in a one-step call's box) shows `●` in its
+place, and an enclosing variable's row `x ●  aus outer_function` points to the
+cell; in the code and the trees the value stays readable with `●` in front,
+and only the current line's `●` gets an arrow. Numbers, strings, tuples and
+other functions stay as they are. An object nothing shown leads to any more
+(from the globals, the open calls' variables, the values the current
+expressions still show, other objects) disappears in the next step; a
+mutable default argument's list is therefore not shown between the calls,
+and comes back as the same object.
+
+The runtime (`_glpython_set_pointers`) gives every object a key
+(`object#<n>`), notes on each step the objects that changed (`objects`),
+which object a value is (`valueObject`, `annotateObject`, a parameter's
+fifth entry) and puts the keys in the rows; `withObjectMarks` adds the `●`
+to the texts, and the → chain keeps the trace as traced (`chainTrace`).
+Display only: with the option off, nothing of it is computed.
+
 ### Functions in one step (P75)
 
 Every function the traced program defines is stepped through, unless the line

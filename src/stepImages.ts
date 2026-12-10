@@ -62,7 +62,7 @@ function keepTextOnOneLine(frame: HTMLElement) {
 }
 
 // How far right the step's content reaches, from the frame's left edge:
-// its text, the boxes' borders, trees and their edges - not the blocks that
+// its text, the boxes' borders, trees and their edges, the objects - not the blocks that
 // span the whole width (lines, rows of the module's frame).
 export function contentRight(frame: HTMLElement): number {
   const left = frame.getBoundingClientRect().left
@@ -74,7 +74,9 @@ export function contentRight(frame: HTMLElement): number {
     range.selectNodeContents(node)
     right = Math.max(right, range.getBoundingClientRect().right - left)
   }
-  for (const element of frame.querySelectorAll('.frame-box:not(.frame-box--root), .frame-tree, svg')) right = Math.max(right, element.getBoundingClientRect().right - left)
+  // With objects (P83): their column with the room of its arrows' loops,
+  // not the arrows' layer, which spans the whole width.
+  for (const element of frame.querySelectorAll('.frame-box:not(.frame-box--root), .frame-tree, svg:not(.visualizer-object-arrows), .visualizer-objects')) right = Math.max(right, element.getBoundingClientRect().right - left)
   return right
 }
 

@@ -3235,6 +3235,279 @@ try {
     }
     await page.close()
   })
+  // P83: objects with arrows, an option of «⋯ Optionen» (off by default).
+  const objectPrograms = {
+    shared: 'a = [1, 2]\nb = a\nb.append(3)\nprint(a)\n',
+    argument: 'def null_anhaengen(xs):\n    xs.append(0)\n\nzahlen = [4, 5]\nnull_anhaengen(zahlen)\nprint(zahlen)\n',
+    grid: 'gitter = [[0] * 3] * 3\ngitter[0][0] = 1\nprint(gitter)\n',
+    defaults: 'def f(x, acc=[]):\n    acc.append(x)\n    return acc\n\nf(1)\nprint(f(2))\n',
+    nonlocal: 'def make_counter():\n    count = 0\n    def inc():\n        nonlocal count\n        count += 1\n        return count\n    return inc\n\na = make_counter()\nb = make_counter()\nprint(a())\nprint(a())\nprint(b())\n',
+    closure: 'def outer_function(x):\n    def inner_function(y):\n        return x + y\n    return inner_function\n\nclosure = outer_function(10)\nprint(closure(5))\nprint(closure(20))\n',
+    gone: 'xs = []\nfor i in range(4):\n    xs = xs + [i]\n',
+    kept: 'xs = []\nfor i in range(4):\n    xs.append(i)\n',
+  }
+  // Waits for the program's first and last line in the view.
+  const showProgram = async (page, frame, source) => {
+    await page.evaluate((source) => document.querySelector('#embed').contentWindow.postMessage({ type: 'glpython:visualize', version: 4, source, files: [{ path: 'main.py', source }], mainFile: 'main.py', mode: 'eval' }, location.origin), source)
+    const lines = source.trimEnd().split('\n')
+    for (let waited = 0; ; waited += 100) {
+      const text = await frame.locator('.visualizer-view > .visualizer-canvas').innerText({ timeout: 60000 }).catch(() => '')
+      const count = await frame.locator('.visualizer-step-count').innerText().catch(() => '')
+      if (text.includes(lines[0]) && text.includes(lines.at(-1)) && text.split('\n').filter((line) => /^\d+$/.test(line)).length >= lines.length && count.includes('Vor der Ausführung')) break
+      if (waited > 60000) throw new Error(`not visualized: ${lines.at(-1)}`)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+  }
+  const objectsOption = (frame) => frame.getByRole('menuitemcheckbox', { name: 'Objekte mit Pfeilen zeigen' })
+  const objectsChecked = async (frame) => {
+    await frame.getByRole('button', { name: 'Optionen' }).click()
+    const checked = await objectsOption(frame).getAttribute('aria-checked') === 'true'
+    await objectsOption(frame).press('Escape')
+    return checked
+  }
+  // Turns the option on or off; the program is traced again, with or
+  // without its objects.
+  const setObjects = async (frame, on) => {
+    await frame.getByRole('button', { name: 'Optionen' }).click()
+    const item = objectsOption(frame)
+    if ((await item.getAttribute('aria-checked') === 'true') !== on) await item.click()
+    await item.press('Escape').catch(() => {})
+    await frame.locator('.visualizer-view > .visualizer-canvas > .visualizer-with-objects').waitFor({ state: on ? 'attached' : 'detached', timeout: 60000 })
+  }
+  // What a step shows of its objects: each object (key, label, values - a
+  // value that is one as its key), every variable's row (by frame, «g» for
+  // the footer) and how many arrows lead to objects.
+  const objectState = (frame) => frame.locator('.visualizer-frame').evaluate((root) => {
+    const canvas = root.querySelector('.visualizer-view > .visualizer-canvas')
+    const valueOf = (element) => element.querySelector('[data-object-ref]')?.dataset.objectRef ?? element.innerText.trim()
+    return JSON.stringify({
+      objects: [...canvas.querySelectorAll('.visualizer-object')].map((object) => ({ key: object.dataset.objectKey, label: object.querySelector('.visualizer-object-label').innerText.trim(), values: [...object.querySelectorAll('.visualizer-object-value')].map(valueOf) })),
+      rows: Object.fromEntries([...root.querySelectorAll('.visualizer-globals-list .locals-row[data-name], .visualizer-view > .visualizer-canvas .frame-vars .locals-row[data-name]')].map((row) => [`${row.closest('.visualizer-globals') ? 'g' : row.closest('[data-frame-id]').dataset.frameId}:${row.dataset.name}`, valueOf(row.querySelector('.locals-value'))])),
+      arrows: root.querySelectorAll('.visualizer-object-arrows > path, .visualizer-object-arrows--frame > path').length,
+      code: [...canvas.querySelectorAll('.visual-object-ref')].filter((ref) => !ref.closest('.frame-vars, .visualizer-objects')).length,
+    })
+  })
+  const objectSteps = async (frame) => {
+    const next = frame.getByRole('button', { name: 'Nächster Schritt' })
+    await frame.getByRole('button', { name: 'Erster Schritt' }).click().catch(() => {})
+    const settle = async () => {
+      let last = null
+      for (let tries = 0; tries < 30; tries += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        const now = await objectState(frame)
+        if (now === last) return JSON.parse(now)
+        last = now
+      }
+      return JSON.parse(last)
+    }
+    const states = [await settle()]
+    while (await next.isEnabled()) {
+      await next.click()
+      states.push(await settle())
+    }
+    return states
+  }
+  const objectChecks = async (label, views) => {
+    const page = await openEmbed({}, '?features=visualize,tree&cap=900')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const frame = page.frameLocator('#embed')
+    try {
+      // Off by default: nothing of it.
+      await showProgram(page, frame, objectPrograms.shared)
+      await showView(frame, 'Kasten')
+      assert.equal(await objectsChecked(frame), false, 'off by default')
+      await last(frame)
+      assert.equal(await frame.locator('.visualizer-with-objects, .visual-object-ref').count(), 0, 'no objects, no ●, with the option off')
+      assert.match(await frame.locator('.visualizer-globals .locals-row[data-name="a"] .locals-value').innerText(), /^\[1, 2/, 'the variable shows its value')
+      await setObjects(frame, true)
+      const byKey = (state) => Object.fromEntries(state.objects.map((object) => [object.key, object]))
+      for (const view of views) {
+        await showView(frame, view)
+        // 1. a and b: one «Liste»; after append 1 2 3.
+        await showProgram(page, frame, objectPrograms.shared)
+        let states = await objectSteps(frame)
+        let end = states.at(-1)
+        assert.deepEqual(end.objects.map(({ label, values }) => [label, values]), [['Liste', ['1', '2', '3']]], `${view}: shared: one list`)
+        assert.ok(end.rows['g:a'] === end.objects[0].key && end.rows['g:b'] === end.objects[0].key, `${view}: shared: a and b point to it`)
+        assert.ok(end.arrows >= 2, `${view}: shared: the arrows`)
+        assert.ok(states.some((state) => state.code > 0), `${view}: shared: ● in the code`)
+        assert.ok((await frame.locator('.console').innerText()).includes('[1, 2, 3]'), `${view}: shared: the output`)
+        // 3. One outer list, its three elements the same inner one.
+        await showProgram(page, frame, objectPrograms.grid)
+        states = await objectSteps(frame)
+        end = states.at(-1)
+        const outer = end.objects.find((object) => object.key === end.rows['g:gitter'])
+        assert.equal(end.objects.length, 2, `${view}: grid: two lists`)
+        assert.equal(new Set(outer.values).size, 1, `${view}: grid: three times the same inner list`)
+        assert.deepEqual(byKey(end)[outer.values[0]].values, ['1', '0', '0'], `${view}: grid: the inner list`)
+        if (view === 'Baum') continue
+        // 2. xs in the call's box and zahlen: the same list.
+        await showProgram(page, frame, objectPrograms.argument)
+        states = await objectSteps(frame)
+        const inCall = states.find((state) => Object.entries(state.rows).some(([name, value]) => name.endsWith(':xs') && value.startsWith('object#')))
+        assert.ok(inCall, `${view}: argument: xs points to an object`)
+        assert.equal(Object.entries(inCall.rows).find(([name]) => name.endsWith(':xs'))[1], inCall.rows['g:zahlen'], `${view}: argument: xs and zahlen, one list`)
+        assert.deepEqual(states.at(-1).objects.map(({ values }) => values), [['4', '5', '0']], `${view}: argument: the list changed`)
+        // 4. The default's list stays one list from call to call.
+        await showProgram(page, frame, objectPrograms.defaults)
+        states = await objectSteps(frame)
+        const accs = new Set(states.flatMap((state) => Object.entries(state.rows).filter(([name]) => name.endsWith(':acc')).map(([, value]) => value)))
+        assert.equal(accs.size, 1, `${view}: defaults: one list in both calls (${[...accs]})`)
+        assert.ok(states.some((state) => state.objects.some((object) => object.values.join() === '1,2')), `${view}: defaults: the list has both values`)
+        // 5. Two «Funktion inc», each with its own «Zelle».
+        await showProgram(page, frame, objectPrograms.nonlocal)
+        states = await objectSteps(frame)
+        end = states.at(-1)
+        const objects = byKey(end)
+        const cellOf = (name) => objects[objects[end.rows[`g:${name}`]].values[0]]
+        assert.deepEqual(end.objects.map((object) => object.label), ['Zelle', 'Funktion inc', 'Zelle', 'Funktion inc'], `${view}: nonlocal: the objects`)
+        assert.deepEqual([cellOf('a').values, cellOf('b').values], [['2'], ['1']], `${view}: nonlocal: a's cell and b's`)
+        // 6. In closure(5): x ● aus outer_function → the cell with 10 (in
+        // «Ersetzung» the call is replaced by its expression: no box).
+        if (view === 'Kasten') {
+        await showProgram(page, frame, objectPrograms.closure)
+        states = await objectSteps(frame)
+        const call = states.find((state) => Object.keys(state.rows).some((name) => name.endsWith(':y')) && Object.entries(state.rows).some(([name, value]) => name.endsWith(':x') && value.startsWith('object#')))
+        assert.ok(call, `${view}: closure: the row x points to an object`)
+        const cell = Object.entries(call.rows).find(([name]) => name.endsWith(':x'))[1]
+        const inner = call.objects.find((object) => object.label === 'Funktion inner_function')
+        assert.deepEqual([byKey(call)[cell].label, byKey(call)[cell].values, inner.values], ['Zelle', ['10'], [cell]], `${view}: closure: «Merkt sich: x» and the row, one cell`)
+        }
+        // 7. Objects nothing points to disappear; with append one list.
+        await showProgram(page, frame, objectPrograms.gone)
+        states = await objectSteps(frame)
+        assert.ok(states.every((state) => state.objects.length <= 2), `${view}: gone: at most the current list and the new one`)
+        assert.equal(states.at(-1).objects.length, 1, `${view}: gone: one list at the end`)
+        await showProgram(page, frame, objectPrograms.kept)
+        states = await objectSteps(frame)
+        assert.equal(new Set(states.flatMap((state) => state.objects.map((object) => object.key))).size, 1, `${view}: kept: one list throughout`)
+      }
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+    await page.close()
+  }
+  await testCase('p83-objects', () => objectChecks('objects with arrows: the checks in «Kasten» and with trees', ['Kasten', 'Baum']))
+  await testCase('p83-objects-ersetzung', () => objectChecks('objects with arrows: the checks in «Ersetzung»', ['Ersetzung']))
+  await testCase('p83-objects-mark', async () => {
+    // 8. A block whose program starts with the mark starts ticked; one
+    // without it with the stored choice (off), and unticking is kept.
+    const label = 'objects with arrows: the course mark'
+    const marked = '# Visualizer: Objekte mit Pfeilen\nxs = [1]\n'
+    const plain = 'xs = [1]\n'
+    try {
+      const page = await openEmbed({}, '?features=visualize&cap=900')
+      const frame = page.frameLocator('#embed')
+      await showProgram(page, frame, marked)
+      assert.equal(await objectsChecked(frame), true, 'with the mark: ticked')
+      await frame.locator('.visualizer-with-objects').waitFor({ timeout: 10000 })
+      await setObjects(frame, false)
+      assert.equal(await objectsChecked(frame), false, 'the learner can untick it')
+      // The next block on the same page, without the mark: unticked.
+      const other = await page.context().newPage()
+      await other.route((url) => url.pathname === '/check-console.html', (route) => route.fulfill({ contentType: 'text/html', body: harness }))
+      await other.goto(`${origin}/check-console.html?features=visualize&cap=900`)
+      await other.waitForFunction(() => window.ready, null, { timeout: 120000 })
+      const otherFrame = other.frameLocator('#embed')
+      await showProgram(other, otherFrame, plain)
+      assert.equal(await objectsChecked(otherFrame), false, 'without the mark: unticked')
+      assert.equal(await otherFrame.locator('.visualizer-with-objects').count(), 0, 'without the mark: no objects')
+      await page.close()
+      // A fresh browser: without the mark, off.
+      const fresh = await openEmbed({}, '?features=visualize&cap=900')
+      const freshFrame = fresh.frameLocator('#embed')
+      await showProgram(fresh, freshFrame, plain)
+      assert.equal(await objectsChecked(freshFrame), false, 'a fresh block without the mark: unticked')
+      await fresh.close()
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+  })
+  await testCase('p83-objects-steps-alike', async () => {
+    // 9. Every step looks the same however it is reached (P82), with the
+    // objects: their order, places and arrows - forwards, backwards, by the
+    // slider, the first and last step, after the option off and on again.
+    const label = 'objects with arrows: steps alike however reached'
+    const page = await openEmbed({}, '?features=visualize,tree&cap=900')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const frame = page.frameLocator('#embed')
+    const button = (name) => frame.getByRole('button', { name })
+    const drawn = () => frame.locator('.visualizer-frame').evaluate((root) => {
+      const canvas = root.querySelector('.visualizer-view > .visualizer-canvas')
+      const canvasRect = canvas.getBoundingClientRect()
+      const frameRect = root.getBoundingClientRect()
+      const round = (d, dx, dy) => d.match(/-?\d+(\.\d+)?/g).map((number, index) => Math.round(Number(number) + (index % 2 === 0 ? dx : dy))).join(',')
+      const layout = canvas.querySelector('.visualizer-with-objects')?.getBoundingClientRect()
+      const arrows = [
+        ...[...canvas.querySelectorAll('.visualizer-object-arrows > path')].map((path) => round(path.getAttribute('d'), layout.left - canvasRect.left, layout.top - canvasRect.top)),
+        ...[...root.querySelectorAll('.visualizer-object-arrows--frame > path')].map((path) => `f:${round(path.getAttribute('d'), frameRect.left - canvasRect.left, frameRect.top - canvasRect.top)}`),
+      ].sort()
+      const places = [...canvas.querySelectorAll('.visualizer-object')].map((object) => { const rect = object.getBoundingClientRect(); return `${object.dataset.objectKey}@${Math.round(rect.left - canvasRect.left)},${Math.round(rect.top - canvasRect.top)}` })
+      const transient = [...root.querySelectorAll('.visualizer-closing-boxes, .visualizer-flights')]
+      for (const element of transient) element.style.display = 'none'
+      const view = canvas.innerText
+      for (const element of transient) element.style.display = ''
+      return JSON.stringify({ arrows, places, view, footer: root.querySelector('.visualizer-globals')?.innerText ?? '' })
+    })
+    const moving = () => frame.locator('.visualizer-frame').evaluate((root) => root.ownerDocument.getAnimations().some((animation) => animation.playState === 'running') || root.querySelector('.visualizer-flights, .visualizer-closing-boxes') !== null)
+    const settled = async () => {
+      let last = null
+      for (let tries = 0; tries < 40; tries += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 60))
+        if (await moving()) continue
+        const now = await drawn()
+        if (now === last) return now
+        last = now
+      }
+      return last ?? drawn()
+    }
+    const count = async () => Number(await frame.locator('.visualizer-scrubber').getAttribute('max')) + 2
+    try {
+      let first = true
+      for (const [name, view] of [['shared', 'Kasten'], ['grid', 'Kasten'], ['grid', 'Ersetzung'], ['grid', 'Baum'], ['nonlocal', 'Kasten'], ['gone', 'Kasten']]) {
+        const what = `${name} in ${view}`
+        await showProgram(page, frame, objectPrograms[name])
+        await showView(frame, view)
+        if (first) { await setObjects(frame, true); first = false }
+        const steps = await count()
+        await button('Erster Schritt').click().catch(() => {})
+        const seen = [await settled()]
+        for (let index = 1; index < steps; index += 1) {
+          await button('Nächster Schritt').click()
+          seen.push(await settled())
+        }
+        assert.ok(seen.some((step) => JSON.parse(step).arrows.length > 0), `${what}: arrows to objects`)
+        for (let index = steps - 2; index >= 0; index -= 1) {
+          await button('Vorheriger Schritt').click()
+          assert.equal(await settled(), seen[index], `${what}, step ${index} backwards`)
+        }
+        for (const index of [Math.floor(steps / 2), 2, steps - 2]) {
+          await frame.locator('.visualizer-scrubber').fill(String(index - 1))
+          assert.equal(await settled(), seen[index], `${what}, step ${index} by the slider`)
+        }
+        await button('Letzter Schritt').click()
+        assert.equal(await settled(), seen[steps - 1], `${what}, the last step`)
+        await button('Erster Schritt').click()
+        assert.equal(await settled(), seen[0], `${what}, the first step`)
+        // The option off and on again: traced again, the same step.
+        const index = Math.max(1, Math.floor(steps / 2))
+        await frame.locator('.visualizer-scrubber').fill(String(index - 1))
+        await settled()
+        await setObjects(frame, false)
+        await setObjects(frame, true)
+        assert.equal(await settled(), seen[index], `${what}, step ${index} after the option off and on`)
+      }
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+    await page.close()
+  })
   await testCase('p74b-output-leading-spaces', async () => {
     // P74 B (P59.2): a Run's output keeps its first line's leading spaces,
     // and the lines after it stay as printed. The run's final output

@@ -41,7 +41,9 @@ export type OneStepFrame = {
 }
 export type OneStepInside = { frames?: OneStepFrame[]; output?: [number, number] }
 
-export type ParamAnnotation = [number, string, string, [number, number, number, number]?]
+// With objects shown (P83), a fifth entry says which object the value is
+// (the fourth is then null if the parameter has no default).
+export type ParamAnnotation = [number, string, string, ([number, number, number, number] | null)?, string?]
 
 export type TraceStep = {
   step: number
@@ -73,6 +75,12 @@ export type TraceStep = {
   // The functions inside this step's list texts (P82): {shown text:
   // [[start, end, function key], ...]}.
   functionTexts?: Record<string, Array<[number, number, string]>>
+  // With objects shown (P83): which object the step's value is, and the
+  // loop variable's annotation; the objects the step shows that changed
+  // since the step before ({key: its description, null once gone}).
+  valueObject?: string
+  annotateObject?: string
+  objects?: Record<string, ObjectDescription | null>
   // The variables functions keep (their cells, P81) whose values this step
   // changed, by cell key (FunctionValue.cells); null once unbound.
   cells?: Record<string, string | null>
@@ -175,8 +183,9 @@ export type BoxReason = 'locals' | 'branches' | 'statements' | 'no-return' | 'ex
 // on the call's value (e.g. "1 * (3 * 2)").
 export type ShortForm = {
   returnNodeId: number
-  // [node id of a parameter name in the return expression, value text]
-  paramValues: Array<[number, string]>
+  // [node id of a parameter name in the return expression, value text,
+  // with objects shown the object it is (P83)]
+  paramValues: Array<[number, string, string?]>
   parens: boolean
 }
 
@@ -224,7 +233,7 @@ export type TraceResult = {
   // A traced REPL input: the session's globals before its first step (the
   // last Run's names and the earlier inputs'), with the full values and
   // trees behind their texts (P61). See withSessionGlobals.
-  globals?: { locals: Record<string, string>; fullValues?: Record<string, number>; trees?: Record<string, number> } | null
+  globals?: { locals: Record<string, string>; fullValues?: Record<string, number>; trees?: Record<string, number>; objects?: Record<string, ObjectDescription | null> } | null
   // The functions the traced file didn't define, by their panel text
   // ("function@parser.py#parse"): what they do, not how (P62).
   functions?: Record<string, ImportedFunction>
@@ -236,6 +245,10 @@ export type TraceResult = {
   // (a nested one or a method named with what is around it, "Baum.tiefe"),
   // and whether the source marks it for one step (P75).
   stepFunctions?: StepFunction[]
+  // Traced with objects (P83); then `trace` has "●" in front of the values
+  // that are objects (withObjectMarks) and `chainTrace` the texts as traced.
+  pointers?: boolean
+  chainTrace?: TraceStep[]
 }
 
 export type StepFunction = { name: string; marked: boolean }
@@ -314,6 +327,73 @@ export function indexShowingStep(steps: TraceStep[], stepNumber: number): number
 export type ImportedFunction = { name: string; signature: string | null; doc: string | null; origin: string }
 export type FunctionValue = { name: string; definedIn: string | null; cells: Array<[string, string]> }
 
+// An object of the view with objects (P83): a list, dict, set, an instance
+// of the program's own class (label: the class), a cell or a function that
+// keeps cells (label: its name). `items` are [what names the item - the
+// index, the key, the attribute, the kept variable; null in a set or a
+// cell -, its value text]; a value
+// text is an object's key ("object#3"), a function's key, a text with the
+// objects in it marked ("(1, \x00object#3\x00)") or a plain text. `more`:
+// how many items aren't shown.
+export type ObjectDescription = { kind: 'list' | 'dict' | 'set' | 'instance' | 'cell' | 'function'; label?: string; items: Array<[string | null, string]>; more?: number }
+
+export function isObjectKey(text: string): boolean {
+  return /^object#\d+$/.test(text)
+}
+
+// The objects shown at `uptoStep`, in the order they were made (P83).
+export function objectsUpTo(trace: TraceStep[], uptoStep: number): Array<[string, ObjectDescription]> {
+  const objects = new Map<string, ObjectDescription>()
+  for (const step of trace) {
+    if (step.step > uptoStep) break
+    if (step.objects) for (const [key, description] of Object.entries(step.objects)) {
+      if (description === null) objects.delete(key)
+      else objects.set(key, description)
+    }
+  }
+  return [...objects].sort(([a], [b]) => Number(a.slice(7)) - Number(b.slice(7)))
+}
+
+// Which object each substituted value and loop variable's annotation of a
+// frame is (P83), like buildFunctionValuesUpTo: {path: {node id: key}}.
+export function buildObjectValuesUpTo(trace: TraceStep[], uptoStep: number, frameId = 0): Map<string, Map<number, string>> {
+  const state = new Map<string, Map<number, string>>()
+  for (const step of trace) {
+    if (step.step > uptoStep) break
+    if (step.frameId !== frameId) continue
+    const byNode = state.get(step.path) ?? new Map<number, string>()
+    state.set(step.path, byNode)
+    if (step.kind === 'loop-iter' && step.resetNodeIds?.length) for (const id of step.resetNodeIds) byNode.delete(id)
+    if (step.kind === 'loop-iter' && step.annotateNodeId !== null) {
+      if (step.annotateObject) byNode.set(step.annotateNodeId, step.annotateObject)
+      else byNode.delete(step.annotateNodeId)
+    }
+    if (step.valueText === null || step.kind !== 'eval') continue
+    if (step.valueObject) byNode.set(step.nodeId, step.valueObject)
+    else byNode.delete(step.nodeId)
+  }
+  return state
+}
+
+// The trace as the view with objects draws it (P83): "●" right before each
+// value that is an object, in the texts themselves, so the lines and the
+// trees make room for it.
+export const OBJECT_MARK = '\u25cf'
+export function withObjectMarks(trace: TraceStep[]): TraceStep[] {
+  return trace.map((step) => {
+    const marked: Partial<TraceStep> = {}
+    if (step.valueObject && step.valueText !== null) marked.valueText = OBJECT_MARK + step.valueText
+    if (step.annotateObject && step.annotateText?.startsWith('=')) marked.annotateText = '=' + OBJECT_MARK + step.annotateText.slice(1)
+    if (step.paramAnnotations?.some((annotation) => annotation[4])) {
+      marked.paramAnnotations = step.paramAnnotations.map((annotation) => annotation[4] ? [annotation[0], '=' + OBJECT_MARK + annotation[1].slice(1), ...annotation.slice(2)] as ParamAnnotation : annotation)
+    }
+    if (step.shortForm?.paramValues.some((entry) => entry[2])) {
+      marked.shortForm = { ...step.shortForm, paramValues: step.shortForm.paramValues.map((entry) => entry[2] ? [entry[0], OBJECT_MARK + entry[1], entry[2]] : entry) }
+    }
+    return Object.keys(marked).length > 0 ? { ...step, ...marked } : step
+  })
+}
+
 // The values of the variables functions keep, as of `uptoStep` (P81): {cell
 // key: value text, null while unbound}.
 export function cellValuesUpTo(trace: TraceStep[], uptoStep: number): Map<string, string | null> {
@@ -360,7 +440,7 @@ export function withSessionGlobals(result: TraceResult | null): TraceStep[] {
   const trace = result?.trace ?? []
   const globals = result?.globals
   if (!globals || Object.keys(globals.locals).length === 0) return trace
-  const before = { step: -1, path: '', func: '<module>', line: 0, endLine: 0, col: 0, endCol: 0, kind: 'exec', label: '', nodeId: -1, value: null, frameId: 0, locals: globals.locals, fullValues: globals.fullValues, trees: globals.trees } as unknown as TraceStep
+  const before = { step: -1, path: '', func: '<module>', line: 0, endLine: 0, col: 0, endCol: 0, kind: 'exec', label: '', nodeId: -1, value: null, frameId: 0, locals: globals.locals, fullValues: globals.fullValues, trees: globals.trees, objects: globals.objects } as unknown as TraceStep
   return [before, ...trace]
 }
 
@@ -1228,7 +1308,7 @@ export function buildEvaluationChain(options: {
     let preset: Array<[number, string]>
     if (enter.shortForm) {
       clipId = enter.shortForm.returnNodeId
-      preset = enter.shortForm.paramValues
+      preset = enter.shortForm.paramValues.map(([nodeId, text]) => [nodeId, text])
     } else {
       const close = closeByFrame.get(frame.frameId)
       if (!close || close.returnNodeId === undefined) return null
