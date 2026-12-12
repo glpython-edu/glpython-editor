@@ -47,9 +47,13 @@ def expect(label, got, want):
         failures.append(f"{label}: got {got!r}, want {want!r}")
 
 
-def trace(source):
-    with contextlib.redirect_stdout(io.StringIO()):
-        return json.loads(runtime["_glpython_trace_program"]("main.py", {"main.py": source}, None))
+def trace(source, pointers=False):
+    runtime["_glpython_set_pointers"](pointers)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return json.loads(runtime["_glpython_trace_program"]("main.py", {"main.py": source}, None))
+    finally:
+        runtime["_glpython_set_pointers"](False)
 
 
 def python(source):
@@ -72,6 +76,20 @@ def in_one_step(source):
 addresses = lambda text: re.sub(r"0x[0-9a-f]+", "0x", text or "")
 
 CASES = {
+    # P88: methods stepped through with objects; Python's own calls in one step.
+    'methods': 'class Konto:\n    def __init__(self, stand):\n        self.stand = stand\n    def einzahlen(self, betrag):\n        self.stand = self.stand + betrag\n        return self.stand\n    def doppelt(self):\n        return self.einzahlen(self.stand)\nk = Konto(10)\nprint(k.einzahlen(5), k.doppelt(), k.stand)\n',
+    'super': 'class A:\n    def __init__(self, x):\n        self.x = x\n    def wer(self):\n        return "A"\nclass B(A):\n    def __init__(self, x):\n        super().__init__(x)\n        self.y = 2\n    def wer(self):\n        return "B" + super().wer()\nclass C(B):\n    pass\nc = C(1)\nprint(c.x, c.y, c.wer(), type(c).__name__)\n',
+    'dunder calls': 'class P:\n    def __init__(self, x):\n        self.x = x\n    def __repr__(self):\n        return f"P({self.x})"\n    def __eq__(self, other):\n        return isinstance(other, P) and self.x == other.x\n    def __lt__(self, other):\n        return self.x < other.x\n    def __len__(self):\n        return self.x\nps = [P(3), P(1)]\nprint(sorted(ps), P(1) == P(1), len(P(4)), ps)\n',
+    'decorated methods': 'class K:\n    n = 0\n    @classmethod\n    def neu(cls):\n        cls.n += 1\n        return cls()\n    @staticmethod\n    def summe(a, b):\n        return a + b\n    @property\n    def doppelt(self):\n        return 2 * K.n\nk = K.neu()\nprint(K.summe(1, 2), k.doppelt, K.n)\n',
+    'mangled': 'class K:\n    def __init__(self):\n        self.__geheim = 1\n    def zeige(self):\n        return self.__geheim\nprint(K().zeige(), K()._K__geheim)\n',
+    'own new': 'class K:\n    def __new__(cls, x):\n        obj = super().__new__(cls)\n        obj.erst = x\n        return obj\n    def __init__(self, x):\n        self.x = x\nk = K(3)\nprint(k.erst, k.x)\n',
+    'init returns': 'class K:\n    def __init__(self):\n        return 1\nK()\n',
+    'init missing': 'class K:\n    def __init__(self, wert):\n        self.wert = wert\nK()\n',
+    'method error': 'class K:\n    def f(self, xs):\n        return xs[5]\nK().f([1])\n',
+    'method default': 'class K:\n    def add(self, x, acc=[]):\n        acc.append(x)\n        return acc\nk = K()\nk.add(1)\nprint(k.add(2))\n',
+    'recursive method': 'class Baum:\n    def __init__(self, wert, kinder=()):\n        self.wert = wert\n        self.kinder = list(kinder)\n    def summe(self):\n        return self.wert + sum(kind.summe() for kind in self.kinder)\n    def tiefe(self):\n        if not self.kinder:\n            return 1\n        return 1 + max([k.tiefe() for k in self.kinder])\nb = Baum(1, [Baum(2), Baum(3, [Baum(4)])])\nprint(b.summe(), b.tiefe())\n',
+    'bound method value': 'class K:\n    def __init__(self, n):\n        self.n = n\n    def mal(self, x):\n        return self.n * x\nf = K(3).mal\nprint(f(2), list(map(K(2).mal, [1, 2])))\n',
+    'nested class': 'def fabrik(start):\n    class Z:\n        def __init__(self):\n            self.n = start\n        def plus(self):\n            self.n += 1\n            return self.n\n    return Z()\nz = fabrik(5)\nprint(z.plus(), z.plus())\n',
     # P87: in place, as Python does it; "del" of an element, a slice, an attribute.
     'augmented in place': 'xs = [1]\nys = xs\nxs += [2]\nprint(ys, ys is xs)\nt = (1,)\nu = t\nt += (2,)\nprint(u, t)\n',
     'augmented message': 'x = 1\nx += "a"\n',
@@ -165,8 +183,9 @@ CASES = {
     'kwonly no default missing': 'def f(*, k):\n    return k\nf()\n',
 }
 for label, source in CASES.items():
-    for variant, program in (("", source), (", in one step", in_one_step(source))):
-        result = trace(program)
+    # P88: with objects too (methods stepped through, chains, targets).
+    for variant, program, pointers in (("", source, False), (", in one step", in_one_step(source), False), (", with objects", source, True), (", with objects, in one step", in_one_step(source), True)):
+        result = trace(program, pointers)
         want_output, want_error = python(program)
         expect(f"{label}{variant}: output", addresses(result["output"]), addresses(want_output))
         expect(f"{label}{variant}: error", result.get("errorMessage"), want_error)
