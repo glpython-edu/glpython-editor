@@ -83,6 +83,15 @@ export type TraceStep = {
   // and the node of the step's statement the change is made at.
   writes?: string[]
   writeNodeId?: number
+  // P88: where in each object the change lands ("index:<i>", "key:<text>",
+  // "attr:<name>", "end"), and the element, entry or row an augmented
+  // assignment reads (drawn the step before, with the write arrows).
+  writeParts?: Record<string, string>
+  writeReads?: Array<[string, string]>
+  // P88: the element, entry or row this step reads ([object key, part]).
+  reads?: Array<[string, string]>
+  // P88: the objects written "(●: K)" inside the value's text, in order.
+  valueMarks?: string[]
   annotateObject?: string
   objects?: Record<string, ObjectDescription | null>
   // The variables functions keep (their cells, P81) whose values this step
@@ -364,22 +373,25 @@ export function objectsUpTo(trace: TraceStep[], uptoStep: number): Array<[string
   return [...objects]
 }
 
-// Which object each substituted value and loop variable's annotation of a
-// frame is (P83), like buildFunctionValuesUpTo: {path: {node id: key}}.
-export function buildObjectValuesUpTo(trace: TraceStep[], uptoStep: number, frameId = 0): Map<string, Map<number, string>> {
-  const state = new Map<string, Map<number, string>>()
+// Which objects each substituted value and loop variable's annotation of a
+// frame show (P83), like buildFunctionValuesUpTo: {path: {node id: keys}},
+// the keys of its "●"s in order (P88: the value's own, then those written
+// "(●: K)" inside it).
+export function buildObjectValuesUpTo(trace: TraceStep[], uptoStep: number, frameId = 0): Map<string, Map<number, string[]>> {
+  const state = new Map<string, Map<number, string[]>>()
   for (const step of trace) {
     if (step.step > uptoStep) break
     if (step.frameId !== frameId) continue
-    const byNode = state.get(step.path) ?? new Map<number, string>()
+    const byNode = state.get(step.path) ?? new Map<number, string[]>()
     state.set(step.path, byNode)
     if (step.kind === 'loop-iter' && step.resetNodeIds?.length) for (const id of step.resetNodeIds) byNode.delete(id)
     if (step.kind === 'loop-iter' && step.annotateNodeId !== null) {
-      if (step.annotateObject) byNode.set(step.annotateNodeId, step.annotateObject)
+      if (step.annotateObject) byNode.set(step.annotateNodeId, [step.annotateObject])
       else byNode.delete(step.annotateNodeId)
     }
     if (step.valueText === null || step.kind !== 'eval') continue
-    if (step.valueObject) byNode.set(step.nodeId, step.valueObject)
+    const keys = [...(step.valueObject ? [step.valueObject] : []), ...(step.valueMarks ?? [])]
+    if (keys.length > 0) byNode.set(step.nodeId, keys)
     else byNode.delete(step.nodeId)
   }
   return state
@@ -389,16 +401,24 @@ export function buildObjectValuesUpTo(trace: TraceStep[], uptoStep: number, fram
 // value that is an object, in the texts themselves, so the lines and the
 // trees make room for it.
 export const OBJECT_MARK = '\u25cf'
-export function withObjectMarks(trace: TraceStep[]): TraceStep[] {
+// P88: a value that already reads "(●: K)" has its "●"; a function kept as
+// an object reads "(●: Funktion inc)" ("\x04" from the runtime, worded by
+// `functionLabel`, e.g. "Funktion {name}"); a parameter holding one reads
+// "p=●".
+const ALREADY_MARKED = /^\(\u25cf: /
+export function withObjectMarks(trace: TraceStep[], functionLabel = 'Function {name}'): TraceStep[] {
+  const word = (text: string) => text.includes('\x04') ? text.replace(new RegExp(`${String.fromCharCode(4)}([^)]*)`, 'g'), (_, name: string) => functionLabel.replace('{name}', name)) : text
+  const prefix = (text: string) => ALREADY_MARKED.test(text) ? text : OBJECT_MARK + text
   return trace.map((step) => {
     const marked: Partial<TraceStep> = {}
-    if (step.valueObject && step.valueText !== null) marked.valueText = OBJECT_MARK + step.valueText
-    if (step.annotateObject && step.annotateText?.startsWith('=')) marked.annotateText = '=' + OBJECT_MARK + step.annotateText.slice(1)
+    if (step.valueObject && step.valueText !== null) marked.valueText = prefix(word(step.valueText))
+    else if (step.valueText?.includes('\x04')) marked.valueText = word(step.valueText)
+    if (step.annotateObject && step.annotateText?.startsWith('=')) marked.annotateText = '=' + prefix(word(step.annotateText.slice(1)))
     if (step.paramAnnotations?.some((annotation) => annotation[4])) {
-      marked.paramAnnotations = step.paramAnnotations.map((annotation) => annotation[4] ? [annotation[0], '=' + OBJECT_MARK + annotation[1].slice(1), ...annotation.slice(2)] as ParamAnnotation : annotation)
+      marked.paramAnnotations = step.paramAnnotations.map((annotation) => annotation[4] ? [annotation[0], ALREADY_MARKED.test(annotation[1].slice(1)) ? '=' + OBJECT_MARK : '=' + OBJECT_MARK + annotation[1].slice(1), ...annotation.slice(2)] as ParamAnnotation : annotation)
     }
     if (step.shortForm?.paramValues.some((entry) => entry[2])) {
-      marked.shortForm = { ...step.shortForm, paramValues: step.shortForm.paramValues.map((entry) => entry[2] ? [entry[0], OBJECT_MARK + entry[1], entry[2]] : entry) }
+      marked.shortForm = { ...step.shortForm, paramValues: step.shortForm.paramValues.map((entry) => entry[2] ? [entry[0], prefix(word(entry[1])), entry[2]] : entry) }
     }
     return Object.keys(marked).length > 0 ? { ...step, ...marked } : step
   })
@@ -747,9 +767,15 @@ export function substitutionModeSteps(trace: TraceStep[]): TraceStep[] {
   const paramNodeIdsByFrame = new Map<number, Set<number>>()
   const pendingIndexByCall = new Map<string, number>()
   const hidden = new Set<number>()
+  // P88: an inline call whose expression had no step of its own (it ends in
+  // an instance: "k.nachfolger") keeps the step that replaces the call.
+  const returnNodeByFrame = new Map<number, number>()
+  const returnShown = new Set<number>()
   trace.forEach((step, index) => {
     if (step.kind === 'call-pending') pendingIndexByCall.set(`${step.frameId}:${step.nodeId}`, index)
+    if (step.kind === 'eval' && returnNodeByFrame.get(step.frameId) === step.nodeId) returnShown.add(step.frameId)
     if (step.kind === 'call-enter' && step.shortForm) {
+      returnNodeByFrame.set(step.frameId, step.shortForm.returnNodeId)
       paramNodeIdsByFrame.set(step.frameId, new Set(step.shortForm.paramValues.map(([nodeId]) => nodeId)))
       const pendingIndex = pendingIndexByCall.get(`${step.parentFrameId ?? 0}:${step.nodeId}`)
       if (pendingIndex !== undefined) hidden.add(pendingIndex)
@@ -757,7 +783,7 @@ export function substitutionModeSteps(trace: TraceStep[]): TraceStep[] {
     }
     const paramNodeIds = paramNodeIdsByFrame.get(step.frameId)
     if (paramNodeIds && (step.kind === 'exec' || (step.kind === 'eval' && paramNodeIds.has(step.nodeId)))) hidden.add(index)
-    if (step.closesFrameId !== null && step.closesFrameId !== undefined && paramNodeIdsByFrame.has(step.closesFrameId)) hidden.add(index)
+    if (step.closesFrameId !== null && step.closesFrameId !== undefined && paramNodeIdsByFrame.has(step.closesFrameId) && (returnShown.has(step.closesFrameId) || !returnNodeByFrame.has(step.closesFrameId))) hidden.add(index)
   })
   return trace.filter((_, index) => !hidden.has(index))
 }

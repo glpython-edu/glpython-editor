@@ -601,16 +601,27 @@ function buildLineSegments(
   const writes = (start: number, end: number) => write !== undefined && write.start < end && start < write.end
   const withWrite = (className: string | undefined) => className ? `${className} visual-write-source` : 'visual-write-source'
   const segments: LineSegment[] = []
-  // Plain text is split where the write range starts and ends; a value or
-  // a marked run is marked whole.
-  const pushText = (start: number, end: number, className?: string, annotationNodeId?: number) => {
-    if (!write || !writes(start, end)) { segments.push({ kind: 'text', text: line.slice(start, end), className, annotationNodeId }); return }
-    if (className) { segments.push({ kind: 'text', text: line.slice(start, end), className: withWrite(className), annotationNodeId }); return }
+  // Code is split where the write range starts and ends (marked as the
+  // next step too, P88: "xs[0]" in "xs[0] = 1"); a value is marked whole.
+  const pieces = (start: number, end: number, className?: string, annotationNodeId?: number): Array<{ start: number; end: number; className?: string; annotationNodeId?: number }> => {
+    if (!write || !writes(start, end)) return [{ start, end, className, annotationNodeId }]
+    if (annotationNodeId !== undefined || (className && className !== nextStepClassName)) return [{ start, end, className: withWrite(className), annotationNodeId }]
     const from = Math.max(start, write.start)
     const to = Math.min(end, write.end)
-    if (from > start) segments.push({ kind: 'text', text: line.slice(start, from) })
-    segments.push({ kind: 'text', text: line.slice(from, to), className: 'visual-write-source' })
-    if (end > to) segments.push({ kind: 'text', text: line.slice(to, end) })
+    return [
+      ...(from > start ? [{ start, end: from, className }] : []),
+      { start: from, end: to, className: withWrite(className) },
+      ...(end > to ? [{ start: to, end, className }] : []),
+    ]
+  }
+  const pushText = (start: number, end: number, className?: string, annotationNodeId?: number) => {
+    const split = pieces(start, end, className, annotationNodeId)
+    // A run marked as the next step stays one marked box around its pieces.
+    if (split.length > 1 && className === nextStepClassName) {
+      segments.push({ kind: 'group', className: nextStepClassName, parts: split.map((piece) => ({ text: line.slice(piece.start, piece.end), className: piece.className === nextStepClassName ? undefined : piece.className?.replace(`${nextStepClassName} `, '') })) })
+      return
+    }
+    for (const piece of split) segments.push({ kind: 'text', text: line.slice(piece.start, piece.end), className: piece.className, annotationNodeId: piece.annotationNodeId })
   }
   let cursor2 = 0
   for (const mark of grouped) {
@@ -618,7 +629,7 @@ function buildLineSegments(
     if (mark.child) {
       if (!mark.continued) segments.push({ kind: 'child', frame: mark.frame ?? null })
     } else if (mark.parts) {
-      segments.push({ kind: 'group', className: nextStepClassName, parts: mark.parts.map((p) => ({ text: line.slice(p.start, p.end), className: writes(p.start, p.end) ? withWrite(p.className) : p.className, annotationNodeId: p.annotationNodeId })) })
+      segments.push({ kind: 'group', className: nextStepClassName, parts: mark.parts.flatMap((p) => pieces(p.start, p.end, p.className, p.annotationNodeId)).map((p) => ({ text: line.slice(p.start, p.end), className: p.className, annotationNodeId: p.annotationNodeId })) })
     } else {
       const className = mark.nextStep ? (mark.className ? `${mark.className} ${nextStepClassName}` : nextStepClassName) : mark.className
       pushText(mark.start, mark.end, className, mark.annotationNodeId)
@@ -636,10 +647,10 @@ function buildLineSegments(
 // a separate highlighting library. Substituted-value/annotation spans keep
 // their own dedicated color instead (see the `className` branch below) and
 // are never re-tokenized.
-function TextSegment({ segment, monaco, functionKey, peekKey, objectKey }: { segment: Extract<LineSegment, { kind: 'text' }>; monaco: Monaco | null; functionKey?: string; peekKey?: string; objectKey?: string }) {
+function TextSegment({ segment, monaco, functionKey, peekKey, objectKeys }: { segment: Extract<LineSegment, { kind: 'text' }>; monaco: Monaco | null; functionKey?: string; peekKey?: string; objectKeys?: string[] }) {
   // Plain code where a change in place starts (P87): its colours kept.
   if (segment.className === 'visual-write-source' && monaco) return <span className="visual-write-source">{tokenizePythonFragment(monaco, segment.text).map((run, index) => <span key={index} className={run.className}>{run.text}</span>)}</span>
-  if (segment.className || !monaco || segment.text === '') return <ValueText text={segment.text} className={segment.className} annotationNodeId={segment.annotationNodeId} functionKey={functionKey} peekKey={peekKey} objectKey={objectKey} />
+  if (segment.className || !monaco || segment.text === '') return <ValueText text={segment.text} className={segment.className} annotationNodeId={segment.annotationNodeId} functionKey={functionKey} peekKey={peekKey} objectKeys={objectKeys} />
   const runs = tokenizePythonFragment(monaco, segment.text)
   return <>{runs.map((run, index) => <span key={index} className={run.className}>{run.text}</span>)}</>
 }
@@ -681,19 +692,39 @@ function openOnKey(event: KeyboardEvent, open: () => void) {
 // full value. A span, not a button, so the line's text stays as it was. A
 // long value is plain inline text, which wraps where the line ends.
 const LONG_VALUE_LENGTH = 30
-function ValueText({ text, className: baseClassName, annotationNodeId, functionKey, peekKey, objectKey }: { text: string; className?: string; annotationNodeId?: number; functionKey?: string; peekKey?: string; objectKey?: string }) {
+function ValueText({ text, className: baseClassName, annotationNodeId, functionKey, peekKey, objectKeys }: { text: string; className?: string; annotationNodeId?: number; functionKey?: string; peekKey?: string; objectKeys?: string[] }) {
   const access = useContext(FullValueContext)
   // A value that is an object (P83): "●" right in front of it.
-  const marked = objectKey ? /^(=?)\u25cf([\s\S]*)$/.exec(text) : null
-  if (marked) return <span className={baseClassName} data-annotation-node-id={annotationNodeId}>{marked[1]}<ObjectRef objectKey={objectKey!} /><ValueText text={marked[2]} functionKey={functionKey} peekKey={peekKey} /></span>
+  const marked = objectKeys?.length ? /^(=?)\u25cf([\s\S]*)$/.exec(text) : null
+  if (marked) return <span className={baseClassName} data-annotation-node-id={annotationNodeId}>{marked[1]}<ObjectRef objectKey={objectKeys![0]} /><ValueText text={marked[2]} functionKey={functionKey} peekKey={peekKey} objectKeys={objectKeys!.slice(1)} /></span>
+  // P88: the objects written "(●: K)" in it, each with its "●".
+  const inner = objectKeys?.length && text.includes(OBJECT_MARK) ? objectKeys : null
   const full = lookupFullValue(access, text)
   const className = text.length > LONG_VALUE_LENGTH && baseClassName?.includes('visual-substituted-value') ? `${baseClassName} visual-substituted-value--long` : baseClassName
   if (functionKey && peekKey && !full) return <FunctionName text={text} functionKey={functionKey} peekKey={peekKey} className={className} annotationNodeId={annotationNodeId} />
   const ranges = !full ? access?.functionTexts?.get(text) : undefined
   if (ranges) return <span className={className} data-annotation-node-id={annotationNodeId}><TextWithFunctions text={text} ranges={ranges} peekKey={peekKey ?? text} /></span>
-  if (!access || !full) return <span className={className} data-annotation-node-id={annotationNodeId}>{text}</span>
+  const shown = inner ? <MarkedText text={text} keys={inner} /> : text
+  if (!access || !full) return <span className={className} data-annotation-node-id={annotationNodeId}>{shown}</span>
   const open = () => access.open(full, null)
-  return <span className={`${className ?? ''} visual-value-more visual-value-more-text`} data-annotation-node-id={annotationNodeId} role="button" tabIndex={0} title={access.t.visualizerShowFullValue ?? 'Show the full value'} onClick={open} onKeyDown={(event) => openOnKey(event, open)}>{text}</span>
+  return <span className={`${className ?? ''} visual-value-more visual-value-more-text`} data-annotation-node-id={annotationNodeId} role="button" tabIndex={0} title={access.t.visualizerShowFullValue ?? 'Show the full value'} onClick={open} onKeyDown={(event) => openOnKey(event, open)}>{shown}</span>
+}
+
+// P88: a text with "●"s, each the object of its key in order; one the step
+// doesn't show loses its "●" ("(●: K)" reads "(K)").
+function MarkedText({ text, keys }: { text: string; keys: string[] }) {
+  const shownObjects = useContext(ShownObjectsContext)
+  const parts: ReactNode[] = []
+  text.split(OBJECT_MARK).forEach((piece, index) => {
+    if (index > 0) {
+      const key = keys[index - 1]
+      if (!key) parts.push(OBJECT_MARK)
+      else if (!shownObjects || shownObjects.has(key)) parts.push(<ObjectRef key={`mark:${index}`} objectKey={key} />)
+      else if (piece.startsWith(': ') && String(parts[parts.length - 1] ?? '').endsWith('(')) piece = piece.slice(2)
+    }
+    parts.push(piece)
+  })
+  return <>{parts}</>
 }
 
 function fullValueLength(value: FullValue, t: CoreStrings): string | null {
@@ -807,7 +838,7 @@ function ObjectsColumn({ objects, previous, step, writes, valueKindLabels, t }: 
         const sequence = (open: string, close: string, empty: string, part: (item: ObjectDescription["items"][number], position: number) => ReactNode) => {
           if (object.items.length === 0 && !object.more) return <div className="visualizer-object-sequence">{empty}</div>
           const last = object.items.length - 1
-          return <div className="visualizer-object-sequence">{object.items.map((item, position) => <Fragment key={position}>{position > 0 && ' '}<span className="visualizer-object-element">{position === 0 && open}{part(item, position)}{position < last || object.more ? ',' : close}</span></Fragment>)}{object.more ? <>{' '}<span className="visualizer-object-element"><span className="visualizer-object-more">{'…'}</span>{close}</span></> : null}</div>
+          return <div className="visualizer-object-sequence">{object.items.map((item, position) => <Fragment key={position}>{position > 0 && ' '}<span className="visualizer-object-element" data-object-part={object.kind === 'list' ? `index:${position}` : object.kind === 'dict' && item[0] !== null ? `key:${item[0]}` : undefined}>{position === 0 && open}{part(item, position)}{position < last || object.more ? ',' : close}</span></Fragment>)}{object.more ? <>{' '}<span className="visualizer-object-element"><span className="visualizer-object-more">{'…'}</span>{close}</span></> : null}</div>
         }
         // A function's name dotted like every value that opens a box (P86).
         // An instance's class dotted when it opens the class's source (P87).
@@ -828,7 +859,7 @@ function ObjectsColumn({ objects, previous, step, writes, valueKindLabels, t }: 
               : object.kind === 'dict' ? sequence('{', '}', '{}', ([name, text], position) => <>{name === null ? null : <PointerText text={name} valueKindLabels={valueKindLabels} peekKey={`object:${key}:key:${position}`} />}{': '}{value(position, name, text)}</>)
               : object.kind === 'cell' ? <div className="visualizer-object-rows">{object.items.map(([, text], position) => <div className="visualizer-object-row" key={position}>{value(position, null, text)}</div>)}</div>
               : object.kind === 'function' ? <div className="visualizer-object-rows">{object.items.map(([name, text], position) => <div className="visualizer-object-row" key={position}><span className="visualizer-object-keeps">{position < (object.defaults ?? 0) ? t.visualizerObjectDefault ?? 'Default' : t.visualizerObjectKeeps ?? 'Remembers:'}</span> <code className="locals-name">{name}</code> {value(position, name, text)}</div>)}</div>
-              : <div className="visualizer-object-rows">{object.items.map(([name, text, origin], position) => <div className="visualizer-object-row" key={position}><span className="locals-name">{name}</span>: {value(position, name, text)}{origin ? <>{' '}<span className="locals-from">{t.visualizerFromClass?.(origin) ?? `from class ${origin}`}</span></> : null}</div>)}{object.more ? <span className="visualizer-object-more">{'…'}</span> : null}</div>}
+              : <div className="visualizer-object-rows">{object.items.map(([name, text, origin], position) => <div className="visualizer-object-row" key={position} data-object-part={`attr:${name}`}><span className="locals-name">{name}</span>: {value(position, name, text)}{origin ? <>{' '}<span className="locals-from">{t.visualizerFromClass?.(origin) ?? `from class ${origin}`}</span></> : null}</div>)}{object.more ? <span className="visualizer-object-more">{'…'}</span> : null}</div>}
             </div>
           </div>
         )
@@ -945,17 +976,51 @@ function FrameObjectArrows({ frameRef }: { frameRef: { current: HTMLDivElement |
 // The module's frame and, right of it, the objects (P83).
 // The element as state: the arrows' effect runs before a parent's ref is
 // set, and a step image's copy (P68) isn't drawn again to catch up.
-function WithObjects({ frame, column, write }: { frame: ReactNode; column: ReactNode; write?: WriteSource }) {
+function WithObjects({ frame, column, write, reads }: { frame: ReactNode; column: ReactNode; write?: WriteSource; reads?: StepReads }) {
   const [layout, setLayout] = useState<HTMLDivElement | null>(null)
-  return <div className="visualizer-with-objects" ref={setLayout}>{frame}{column}<ObjectArrows layout={layout} write={write} /></div>
+  return <div className="visualizer-with-objects" ref={setLayout}>{frame}{column}<ObjectArrows layout={layout} write={write} reads={reads} /></div>
 }
 
 // A change in place (P87): the objects the step changed and where in its
 // statement (a tree's node "frame id:node id", else the code marked
 // `visual-write-source`).
-type WriteSource = { keys: string[]; treeKey: string }
+type WriteSource = { keys: string[]; treeKey: string; parts?: Record<string, string>; reads?: Array<[string, string]> }
+// P88: the reads of one element, entry or row in the step, to the value
+// they gave (a tree's node "frame id:node id", else the substituted value).
+type StepReads = { reads: Array<[string, string]>; frameId: number; nodeId: number }
 
-function ObjectArrows({ layout, write }: { layout: HTMLDivElement | null; write?: WriteSource }) {
+// P88: where an arrow meets a part of an object ("index:<i>", "key:<text>",
+// "attr:<name>", "end"): a row from the box's left side, an element or an
+// entry from above; without the part, the box (P87).
+function objectPartAnchor(layout: HTMLElement, key: string, part: string | undefined): { x: number; y: number; from: 'left' | 'above' } | null {
+  const box = layout.querySelector<HTMLElement>(`.visualizer-object[data-object-key="${CSS.escape(key)}"]`)
+  if (!box) return null
+  const at = canvasOffset(box, layout)
+  const fallback = { x: at.left, y: at.top + Math.min(11, box.offsetHeight / 2), from: 'left' as const }
+  if (!part) return fallback
+  if (part !== 'end') {
+    const element = box.querySelector<HTMLElement>(`[data-object-part="${CSS.escape(part)}"]`)
+    if (!element) return fallback
+    const place = canvasOffset(element, layout)
+    if (element.classList.contains('visualizer-object-row')) return { x: at.left, y: place.top + element.offsetHeight / 2, from: 'left' }
+    return { x: place.left + element.offsetWidth / 2, y: place.top, from: 'above' }
+  }
+  const elements = box.querySelectorAll<HTMLElement>('.visualizer-object-element')
+  if (elements.length > 0) {
+    const last = elements[elements.length - 1]
+    const place = canvasOffset(last, layout)
+    return { x: place.left + last.offsetWidth + 3, y: place.top, from: 'above' }
+  }
+  if (box.querySelector('.visualizer-object-sequence')) return fallback
+  // A new row: after the object's own rows, before those of its class.
+  const own = [...box.querySelectorAll<HTMLElement>('.visualizer-object-row')].filter((row) => !row.querySelector('.locals-from'))
+  const after = own.length > 0 ? own[own.length - 1] : box.querySelector<HTMLElement>('.visualizer-object-label')
+  if (!after) return fallback
+  const place = canvasOffset(after, layout)
+  return { x: at.left, y: place.top + after.offsetHeight, from: 'left' }
+}
+
+function ObjectArrows({ layout, write, reads }: { layout: HTMLDivElement | null; write?: WriteSource; reads?: StepReads }) {
   const markerId = `glp-object-arrowhead-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`
   const writeMarkerId = `${markerId}-write`
   const [paths, setPaths] = useState<string[]>([])
@@ -1019,28 +1084,52 @@ function ObjectArrows({ layout, write }: { layout: HTMLDivElement | null; write?
           next.push(`M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`)
         }
       }
-      // The grey write arrows (P87): from where the statement changed the
-      // object to its box, leaving on the side that faces it.
+      // The grey write arrows (P87), drawn the step before the change
+      // (P88): from where the statement will change the object to the part
+      // that changes; an augmented assignment's read from where the old
+      // value is to the same place in the code.
       const writes: string[] = []
+      const curve = (x1: number, y1: number, leave: 'left' | 'right' | 'up', x2: number, y2: number, enter: 'left' | 'right' | 'above') => {
+        const dx = Math.max(Math.abs(x2 - x1) * 0.5, 40)
+        const c1 = leave === 'up' ? `${x1.toFixed(1)} ${(y1 - 30).toFixed(1)}` : `${(x1 + (leave === 'right' ? dx : -dx)).toFixed(1)} ${y1.toFixed(1)}`
+        const c2 = enter === 'above' ? `${x2.toFixed(1)} ${(y2 - 30).toFixed(1)}` : `${(x2 + (enter === 'right' ? dx : -dx)).toFixed(1)} ${y2.toFixed(1)}`
+        return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${c1}, ${c2}, ${x2.toFixed(1)} ${y2.toFixed(1)}`
+      }
+      const rectOf = (elements: HTMLElement[]) => {
+        const boxes = elements.map((element) => { const at = canvasOffset(element, layout); return { left: at.left, top: at.top, right: at.left + element.offsetWidth, bottom: at.top + element.offsetHeight } })
+        return { left: Math.min(...boxes.map((box) => box.left)), right: Math.max(...boxes.map((box) => box.right)), top: Math.min(...boxes.map((box) => box.top)), bottom: Math.max(...boxes.map((box) => box.bottom)) }
+      }
       const sources = write ? [...layout.querySelectorAll<HTMLElement>(`[data-tree-key="${CSS.escape(write.treeKey)}"]`)] : []
       if (write && sources.length === 0) sources.push(...layout.querySelectorAll<HTMLElement>('.visual-write-source'))
       if (write && sources.length > 0) {
-        const boxes = sources.map((source) => { const at = canvasOffset(source, layout); return { left: at.left, top: at.top, right: at.left + source.offsetWidth, bottom: at.top + source.offsetHeight } })
-        const left = Math.min(...boxes.map((box) => box.left))
-        const right = Math.max(...boxes.map((box) => box.right))
-        const top = Math.min(...boxes.map((box) => box.top))
-        const bottom = Math.max(...boxes.map((box) => box.bottom))
+        const { left, right, top, bottom } = rectOf(sources)
+        const y1 = (top + bottom) / 2
         for (const key of write.keys) {
-          const target = layout.querySelector<HTMLElement>(`.visualizer-object[data-object-key="${CSS.escape(key)}"]`)
-          if (!target) continue
-          const to = canvasOffset(target, layout)
-          const dir = to.left + target.offsetWidth / 2 >= (left + right) / 2 ? 1 : -1
-          const x1 = dir === 1 ? right : left
-          const y1 = (top + bottom) / 2
-          const x2 = dir === 1 ? to.left : to.left + target.offsetWidth
-          const y2 = to.top + Math.min(11, target.offsetHeight / 2)
-          const dx = Math.max(Math.abs(x2 - x1) * 0.5, 40)
-          writes.push(`M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx * dir).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx * dir).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`)
+          const anchor = objectPartAnchor(layout, key, write.parts?.[key])
+          if (!anchor) continue
+          const toRight = anchor.x >= (left + right) / 2
+          writes.push(curve(toRight ? right : left, y1, toRight ? 'right' : 'left', anchor.x, anchor.y, anchor.from === 'above' ? 'above' : toRight ? 'left' : 'right'))
+        }
+        for (const [key, part] of write.reads ?? []) {
+          const anchor = objectPartAnchor(layout, key, part)
+          if (!anchor) continue
+          writes.push('read:' + curve(anchor.x, anchor.y, anchor.from === 'above' ? 'up' : 'left', right + 2, y1, 'right'))
+        }
+      }
+      // The reads of one element, entry or row in this step (P88): from it
+      // to the value it gave.
+      if (reads) {
+        const own = (element: Element) => Number(element.closest('[data-frame-id]')?.getAttribute('data-frame-id') ?? 0) === reads.frameId
+        const inTree = [...layout.querySelectorAll<HTMLElement>(`[data-tree-key="${CSS.escape(`${reads.frameId}:${reads.nodeId}`)}"]`)]
+        const values = [...layout.querySelectorAll<HTMLElement>(`.visual-substituted-value[data-annotation-node-id="${reads.nodeId}"]`)]
+        const target = inTree[0] ?? values.find(own) ?? values[0]
+        if (target) {
+          const at = rectOf([target])
+          for (const [key, part] of reads.reads) {
+            const anchor = objectPartAnchor(layout, key, part)
+            if (!anchor || anchor.x < at.right) continue
+            writes.push('read:' + curve(anchor.x, anchor.y, anchor.from === 'above' ? 'up' : 'left', at.right + 2, (at.top + at.bottom) / 2, 'right'))
+          }
         }
       }
       const writesChanged = writes.length !== writePathsRef.current.length || writes.some((path, index) => path !== writePathsRef.current[index])
@@ -1078,7 +1167,7 @@ function ObjectArrows({ layout, write }: { layout: HTMLDivElement | null; write?
   return (<>
     {writePaths.length > 0 && <svg className="visualizer-connectors visualizer-write-arrows" aria-hidden="true">
       <defs><marker id={writeMarkerId} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>
-      {writePaths.map((d, index) => <path key={index} d={d} markerEnd={`url(#${writeMarkerId})`} />)}
+      {writePaths.map((d, index) => <path key={index} d={d.replace(/^read:/, '')} data-arrow={d.startsWith('read:') ? 'read' : 'write'} markerEnd={`url(#${writeMarkerId})`} />)}
     </svg>}
     {paths.length > 0 && <svg className="visualizer-connectors visualizer-object-arrows" aria-hidden="true" opacity={0.55}>
       <defs><marker id={markerId} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill={color || undefined} stroke="none" /></marker></defs>
@@ -1747,10 +1836,11 @@ function Frame(props: FrameProps) {
       })()
     : []
 
-  // The current step's change in place (P87), with objects only.
-  const writeRanges = objectView && currentStep?.writes?.length && currentStep.writeNodeId !== undefined && currentStep.frameId === frameId && currentStep.path === path
+  // The next step's change in place (P87), announced the step before
+  // (P88), with objects only.
+  const writeRanges = objectView && nextStep?.writes?.length && nextStep.writeNodeId !== undefined && nextStep.kind !== 'call-enter' && nextStep.frameId === frameId && nextStep.path === path
     ? (() => {
-        const writeNode = nodeIndex.get(currentStep.writeNodeId!)
+        const writeNode = nodeIndex.get(nextStep.writeNodeId!)
         if (!writeNode) return []
         const range = locateNodeRenderedRange(lineOffsets, nodeIndex, substitutions, annotations, writeNode, false, substitutionContext)
         if (!range) return []
@@ -1785,16 +1875,16 @@ function Frame(props: FrameProps) {
   // The values that are objects (P83): substituted values, loop variables'
   // annotations, the parameters' values in a box's header or an inline call.
   const objectsByNode = objectView ? buildObjectValuesUpTo(trace, uptoStep, frameId).get(path) : undefined
-  const paramObjects = new Map<number, string>(objectView ? [
-    ...(openFrame?.paramAnnotations ?? []).flatMap((annotation): Array<[number, string]> => annotation[4] ? [[annotation[0], annotation[4]]] : []),
-    ...(scope.kind === 'inline' ? openFrame?.shortForm?.paramValues ?? [] : []).flatMap((entry): Array<[number, string]> => entry[2] ? [[entry[0], entry[2]]] : []),
+  const paramObjects = new Map<number, string[]>(objectView ? [
+    ...(openFrame?.paramAnnotations ?? []).flatMap((annotation): Array<[number, string[]]> => annotation[4] ? [[annotation[0], [annotation[4]]]] : []),
+    ...(scope.kind === 'inline' ? openFrame?.shortForm?.paramValues ?? [] : []).flatMap((entry): Array<[number, string[]]> => entry[2] ? [[entry[0], [entry[2]]]] : []),
   ] : [])
   const objectAt = (nodeId: number | undefined) => nodeId === undefined ? undefined : objectsByNode?.get(nodeId) ?? paramObjects.get(nodeId)
   // In a tree (P82), a leaf that is a function's value, or a list with
   // functions in it: its node key is "frame id:node id". With objects
   // (P83), "●" in front of one that is an object.
   const treeFunctions = new Map<number, Map<string, Map<number, string>>>()
-  const treeObjects = new Map<number, Map<string, Map<number, string>>>()
+  const treeObjects = new Map<number, Map<string, Map<number, string[]>>>()
   const treeFunctionText = (node: TreeNode): ReactNode | undefined => {
     if (node.kind !== 'leaf' || !node.key) return undefined
     const [keyFrame, keyNode] = node.key.split(':').map(Number)
@@ -1807,12 +1897,16 @@ function Frame(props: FrameProps) {
       }
       return <TreeLeafText text={shown} peekKey={`tree:${node.key}`} />
     }
-    if (objectView && node.text.startsWith(OBJECT_MARK)) {
+    if (objectView && node.text.includes(OBJECT_MARK)) {
       let objects = treeObjects.get(keyFrame)
       if (!objects) treeObjects.set(keyFrame, objects = buildObjectValuesUpTo(trace, uptoStep, keyFrame))
       const shortForm = openFrames.get(keyFrame)?.shortForm?.paramValues.find(([nodeId]) => nodeId === keyNode)?.[2]
-      const objectKey = [...objects.values()].map((byNode) => byNode.get(keyNode)).find(Boolean) ?? shortForm
-      if (objectKey) return <><ObjectRef objectKey={objectKey} />{text(node.text.slice(OBJECT_MARK.length))}</>
+      const keys = [...objects.values()].map((byNode) => byNode.get(keyNode)).find(Boolean) ?? (shortForm ? [shortForm] : undefined)
+      if (keys?.length && node.text.startsWith(OBJECT_MARK)) {
+        const rest = node.text.slice(OBJECT_MARK.length)
+        return <><ObjectRef objectKey={keys[0]} />{rest.includes(OBJECT_MARK) ? <MarkedText text={rest} keys={keys.slice(1)} /> : text(rest)}</>
+      }
+      if (keys?.length) return <MarkedText text={node.text} keys={keys} />
     }
     return text(node.text)
   }
@@ -1875,10 +1969,10 @@ function Frame(props: FrameProps) {
   ) : segment.kind === 'child' ? renderChild(segment.frame!, segmentIndex) : segment.kind === 'group' ? (
 
     <span key={segmentIndex} className={segment.className}>
-      {segment.parts.map((part, partIndex) => <ValueText key={partIndex} text={part.text} className={part.className} annotationNodeId={part.annotationNodeId} functionKey={functionAt(part.className, part.annotationNodeId)} peekKey={`${frameId}:${part.annotationNodeId}`} objectKey={objectAt(part.annotationNodeId)} />)}
+      {segment.parts.map((part, partIndex) => <ValueText key={partIndex} text={part.text} className={part.className} annotationNodeId={part.annotationNodeId} functionKey={functionAt(part.className, part.annotationNodeId)} peekKey={`${frameId}:${part.annotationNodeId}`} objectKeys={objectAt(part.annotationNodeId)} />)}
     </span>
   ) : (
-    <TextSegment key={segmentIndex} segment={segment} monaco={monaco} functionKey={functionAt(segment.className, segment.annotationNodeId)} peekKey={`${frameId}:${segment.annotationNodeId}`} objectKey={objectAt(segment.annotationNodeId)} />
+    <TextSegment key={segmentIndex} segment={segment} monaco={monaco} functionKey={functionAt(segment.className, segment.annotationNodeId)} peekKey={`${frameId}:${segment.annotationNodeId}`} objectKeys={objectAt(segment.annotationNodeId)} />
   ))
   const lineSegments = (line: string, lineStart: number) => errorRanges.length > 0
     ? buildLineSegments(line, lineStart, rendered.highlights, annotationHighlights, childRanges, errorRanges, 'visual-error-node', writeRanges)
@@ -2492,7 +2586,7 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
         const traced = event.data as TraceResult
         // With objects (P83): "●" in front of the values that are objects;
         // the → chain keeps the texts as they are.
-        const result = traced.pointers ? { ...traced, chainTrace: traced.trace, trace: withObjectMarks(traced.trace) } : traced
+        const result = traced.pointers ? { ...traced, chainTrace: traced.trace, trace: withObjectMarks(traced.trace, t.visualizerObjectFunction) } : traced
         setVisualTrace(result)
         // Traced again with other choices: as close as possible to the
         // step shown before (P75).
@@ -3061,7 +3155,8 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
   // callee's frame box correctly stays closed for the one extra step this
   // adds.
   const nextStepFuncLookup = useMemo(() => {
-    if (!nextTraceStep || nextTraceStep.kind !== 'call-pending' || nextTraceStep.lookupName === null || nextTraceStep.lookupFrameId === null) return null
+    // P88: a class of the program called in one step reads its row too.
+    if (!nextTraceStep || (nextTraceStep.kind !== 'call-pending' && nextTraceStep.kind !== 'eval') || !nextTraceStep.lookupName || nextTraceStep.lookupFrameId === null || nextTraceStep.lookupFrameId === undefined) return null
     return { frameId: nextTraceStep.lookupFrameId, varName: nextTraceStep.lookupName }
   }, [nextTraceStep])
 
@@ -3288,7 +3383,7 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
     const upto = view.currentStep?.step ?? -1
     const objects = objectsUpTo(globalsTrace, upto)
     const previous = view.previousStepNumber === null ? null : new Map(objectsUpTo(globalsTrace, view.previousStepNumber))
-    return <ShownObjectsContext.Provider value={new Set(objects.map(([key]) => key))}><WithObjects write={view.currentStep?.writes?.length && view.currentStep.writeNodeId !== undefined ? { keys: view.currentStep.writes, treeKey: `${view.currentStep.frameId}:${view.currentStep.writeNodeId}` } : undefined} frame={frame} column={objects.length > 0 ? <ObjectsColumn objects={objects} previous={previous} step={upto} writes={view.currentStep?.writes} valueKindLabels={valueKindLabels} t={t} /> : null} /></ShownObjectsContext.Provider>
+    return <ShownObjectsContext.Provider value={new Set(objects.map(([key]) => key))}><WithObjects write={!unmarked && view.nextStep?.writes?.length && view.nextStep.writeNodeId !== undefined ? { keys: view.nextStep.writes, treeKey: `${view.nextStep.frameId}:${view.nextStep.writeNodeId}`, parts: view.nextStep.writeParts, reads: view.nextStep.writeReads } : undefined} reads={view.currentStep?.reads?.length ? { reads: view.currentStep.reads, frameId: view.currentStep.frameId, nodeId: view.currentStep.nodeId } : undefined} frame={frame} column={objects.length > 0 ? <ObjectsColumn objects={objects} previous={previous} step={upto} writes={view.currentStep?.writes} valueKindLabels={valueKindLabels} t={t} /> : null} /></ShownObjectsContext.Provider>
   }
   // What a call evaluated in one step did inside (P76): the boxes of its
   // calls at the moment of the error, one inside the other, as «Kasten»

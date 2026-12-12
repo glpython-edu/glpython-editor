@@ -3298,7 +3298,19 @@ try {
       header: [...canvas.querySelectorAll('.visual-param-annotation [data-object-ref]')].map((ref) => ref.dataset.objectRef),
       texts: [...canvas.querySelectorAll('.visualizer-object')].map((object) => object.querySelector('.visualizer-object-sequence, .visualizer-object-rows')?.innerText.replace(/\s+/g, ' ').trim() ?? ''),
       colors: [...new Set([...root.querySelectorAll('.visualizer-object-arrows > path, .visualizer-object-arrows--frame > path, .visualizer-object-arrows marker path, .visual-object-ref')].map((element) => { const style = getComputedStyle(element); return element.matches('.visual-object-ref') ? `dot ${style.color} ${style.opacity}` : element.closest('marker') ? `head ${style.fill}` : `arrow ${style.stroke} ${getComputedStyle(element.closest('svg')).opacity}` }))].sort(),
-      writeArrows: root.querySelectorAll('.visualizer-write-arrows > path').length,
+      writeArrows: root.querySelectorAll('.visualizer-write-arrows > path[data-arrow="write"]').length,
+      readArrows: root.querySelectorAll('.visualizer-write-arrows > path[data-arrow="read"]').length,
+      // P88: where each of those arrows ends: the part of an object
+      // ("index:0", "attr:n") or "-" (the box, the end of its content).
+      writeEnds: [...root.querySelectorAll('.visualizer-write-arrows > path[data-arrow="write"]')].map((path) => {
+        const end = path.getPointAtLength(path.getTotalLength())
+        const at = path.ownerSVGElement.getBoundingClientRect()
+        const hit = root.ownerDocument.elementsFromPoint(at.left + end.x, at.top + end.y + 3).find((element) => element.matches('[data-object-part], .visualizer-object'))
+        return hit?.dataset.objectPart ?? '-'
+      }),
+      nextText: [...canvas.querySelectorAll('.visual-next-step')].map((element) => element.innerText).join(''),
+      lookups: root.querySelectorAll('.visualizer-connectors:not(.visualizer-object-arrows):not(.visualizer-object-arrows--frame):not(.visualizer-write-arrows) > path').length,
+      canvasText: canvas.innerText + '\n' + (root.querySelector('.visualizer-globals')?.innerText ?? ''),
       written: [...canvas.querySelectorAll('.visualizer-object-written')].map((element) => element.closest('.visualizer-object').dataset.objectKey),
       writeSource: [...canvas.querySelectorAll('.visual-write-source')].map((element) => element.innerText).join(''),
       readColors: [...new Set([...root.querySelectorAll('.visualizer-connectors:not(.visualizer-object-arrows):not(.visualizer-object-arrows--frame) > path')].map((path) => getComputedStyle(path).stroke))],
@@ -3587,6 +3599,9 @@ try {
     writes: 'xs = [0, 0]\nd = {}\nclass P:\n    pass\nk = P()\nxs.append(1)\nxs[0] = 1\nxs += [1]\ndel xs[0]\nd["a"] = 1\nk.n = 1\nxs.count(0)\nlen(xs)\nprint(xs)\n',
     oneStep: '# Visualizer: in einem Schritt\ndef anhaengen(xs):\n    xs.append(0)\n\nzahlen = [4, 5]\nanhaengen(zahlen)\nprint(zahlen)\n',
   }
+  // The steps with write arrows (P88: the step before the change) and the
+  // objects marked as changed in the step after them.
+  const writeSteps = (states) => states.flatMap((state, index) => state.writeArrows > 0 ? [{ arrows: state.writeArrows, source: state.writeSource, ends: state.writeEnds, written: states[index + 1]?.written ?? [] }] : [])
   const p87Checks = async (label, views) => {
     const page = await openEmbed({}, '?features=visualize,tree&cap=900')
     await page.emulateMedia({ reducedMotion: 'reduce' })
@@ -3608,9 +3623,10 @@ try {
           assert.equal(textOf(end, end.rows[`g:${name}`]), 'items: ● aus Klasse K', `${view}: class: ${name}'s row`)
           assert.deepEqual(end.objects.find((object) => object.key === end.rows[`g:${name}`]).values, [list], `${view}: class: ${name} points to K's list`)
         }
-        const appended = states.filter((state) => state.writeArrows > 0)
+        // P88: the arrow in the step before the change, the mark after it.
+        const appended = writeSteps(states)
         // (With trees it starts at the call's node in the tree.)
-        assert.deepEqual(appended.map((state) => [state.writeArrows, state.written, view === 'Baum' ? '' : state.writeSource]), [[1, [list], view === 'Baum' ? '' : 'k1.items.append(1)']], `${view}: class: one write arrow, from k1.items.append(1) to the list`)
+        assert.deepEqual(appended.map((step) => [step.arrows, step.written, view === 'Baum' ? '' : step.source]), [[1, [list], view === 'Baum' ? '' : 'k1.items.append(1)']], `${view}: class: one write arrow, from k1.items.append(1) to the list`)
         targets[`${view}:klass`] = states.map((state) => state.written.join())
         // 2. Shadowing.
         await showProgram(page, frame, p87Programs.shadow)
@@ -3626,32 +3642,34 @@ try {
         // 5. One write arrow for each change in place, none for reading.
         await showProgram(page, frame, p87Programs.writes)
         states = await objectSteps(frame)
-        const writing = states.filter((state) => state.writeArrows > 0)
-        assert.deepEqual(writing.map((state) => [state.writeArrows, state.written.length]), Array(6).fill([1, 1]), `${view}: writes: six steps with one arrow each (${JSON.stringify(writing.map((state) => state.writeSource))})`)
+        const writing = writeSteps(states)
+        assert.deepEqual(writing.map((step) => [step.arrows, step.written.length]), Array(6).fill([1, 1]), `${view}: writes: six steps with one arrow each (${JSON.stringify(writing.map((step) => step.source))})`)
+        // P88: to the element, entry or row (a new one: after the content).
+        assert.deepEqual(writing.map((step) => step.ends[0]), ['-', 'index:0', '-', 'index:0', '-', '-'], `${view}: writes: the arrows' ends`)
         // (k in k.n reads as its value, as without P87.)
-        if (view !== 'Baum') assert.deepEqual(writing.map((state) => state.writeSource.replace(/^●<__main__\.P object at 0x[0-9a-f]+>/, 'k')), ['xs.append(1)', 'xs[0]', 'xs', 'xs[0]', 'd["a"]', 'k.n'], `${view}: writes: from the expressions`)
+        if (view !== 'Baum') assert.deepEqual(writing.map((step) => step.source), ['xs.append(1)', 'xs[0]', 'xs', 'xs[0]', 'd["a"]', 'k.n'], `${view}: writes: from the expressions`)
         targets[`${view}:writes`] = states.map((state) => state.written.join())
         // 6. Nested: the inner list only.
         await showProgram(page, frame, objectPrograms.grid)
         states = await objectSteps(frame)
         end = states.at(-1)
         const outer = end.objects.find((object) => object.key === end.rows['g:gitter'])
-        assert.deepEqual(states.filter((state) => state.writeArrows > 0).map((state) => state.written), [[outer.values[0]]], `${view}: nested: the inner list only`)
+        assert.deepEqual(writeSteps(states).map((step) => step.written), [[outer.values[0]]], `${view}: nested: the inner list only (${JSON.stringify(states.map((state) => [state.writeArrows, state.written, state.nextText, state.writeSource]))})`)
         targets[`${view}:grid`] = states.map((state) => state.written.join())
         // 7. A one-step call: from the call.
         await showProgram(page, frame, p87Programs.oneStep)
         states = await objectSteps(frame)
-        const call = states.filter((state) => state.writeArrows > 0)
+        const call = writeSteps(states)
         assert.equal(call.length, 1, `${view}: one step: one arrow`)
-        // (The call is a whole statement: in its step it reads as its value.)
-        if (view !== 'Baum') assert.equal(call[0].writeSource, 'None', `${view}: one step: from the call`)
+        // P88: from the call, before it is replaced.
+        if (view !== 'Baum') assert.match(call[0].source, /^anhaengen\(/, `${view}: one step: from the call`)
         targets[`${view}:oneStep`] = states.map((state) => state.written.join())
         // 8. The mutable default: in both calls.
         await showProgram(page, frame, objectPrograms.defaults)
         states = await objectSteps(frame)
-        const appends = states.filter((state) => state.writeArrows > 0)
+        const appends = writeSteps(states)
         assert.equal(appends.length, 2, `${view}: defaults: an arrow in both calls`)
-        assert.equal(new Set(appends.map((state) => state.written.join())).size, 1, `${view}: defaults: to the one list`)
+        assert.equal(new Set(appends.map((step) => step.written.join())).size, 1, `${view}: defaults: to the one list`)
         targets[`${view}:defaults`] = states.map((state) => state.written.join())
       }
       // 9. The same targets in every view («Ersetzung» shows a subset of
@@ -3668,6 +3686,86 @@ try {
   }
   await testCase('p87-objects', () => p87Checks('objects with arrows: class rows, write arrows (P87), «Kasten» and «Ersetzung»', ['Kasten', 'Ersetzung']))
   await testCase('p87-objects-trees', () => p87Checks('objects with arrows: class rows, write arrows (P87), with trees', ['Baum']))
+  // P88: instances in the code, reads and writes at the element, write
+  // arrows before the change.
+  const p88Programs = {
+    notation: 'class K:\n    def __init__(self, wert):\n        self.wert = wert\n\nk1 = K(5)\nleute = [k1, K(7)]\nb = leute[0]\nprint(leute[1].wert)\n',
+    shadowPlus: 'class K:\n    zaehler = 0\n\nk1 = K()\nk1.zaehler += 1\n',
+    reads: 'xs = [3, 4]\nd = {"a": 1}\nprint(xs[1] + d["a"])\nprint(len(xs))\n',
+    chain: 'class Knoten:\n    def __init__(self, wert, nachfolger=None):\n        self.wert = wert\n        self.nachfolger = nachfolger\n\ndef naechster(k):\n    return k.nachfolger\n\nk = Knoten(1, Knoten(2))\nprint(naechster(k).wert)\n',
+    counter: 'def make_counter():\n    count = 0\n    def inc():\n        nonlocal count\n        count += 1\n        return count\n    return inc\n\na = make_counter()\n',
+    dataclass: 'from dataclasses import dataclass\n\n@dataclass\nclass P:\n    x: int\n    y: int\n\np = P(1, 2)\n',
+    variable: 'x = 5\n',
+  }
+  const p88Checks = async (label, views) => {
+    const page = await openEmbed({}, '?features=visualize,tree&cap=900')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const frame = page.frameLocator('#embed')
+    try {
+      await showProgram(page, frame, p88Programs.variable)
+      await setObjects(frame, true)
+      const seen = {}
+      for (const view of views) {
+        await showView(frame, view)
+        // 1. Notation: K(5) read from the row K, then (●: K); k1 and
+        // leute[0] as written; leute[1].wert in one step from the row wert.
+        await showProgram(page, frame, p88Programs.notation)
+        let states = await objectSteps(frame)
+        seen[`${view}:notation`] = states.map((state) => JSON.stringify([state.objects.map((object) => object.label), state.writeEnds]))
+        assert.ok(states.every((state) => !state.canvasText.includes('0x')), `${view}: notation: no address`)
+        // (With trees the class's node is the next step a state later.)
+        assert.ok(states.some((state) => (state.nextText === 'K(5)' || (view === 'Baum' && state.nextText === 'K')) && state.lookups > 0), `${view}: notation: K(5) read from the row K (${JSON.stringify(states.map((state) => [state.nextText, state.lookups]))})`)
+        assert.ok(states.some((state) => state.canvasText.includes('k1 = (●: K)')), `${view}: notation: k1 = (●: K) (${states.map((state) => state.canvasText.split('\n').find((line) => line.startsWith('k1 = ')))})`)
+        assert.ok(states.some((state) => state.canvasText.includes('leute = [k1, (●: K)]') || state.canvasText.includes('leute = [k1, (K)]')), `${view}: notation: K(7) in the list`)
+        assert.ok(states.every((state) => !/b = (?!leute\[0\])/.test(state.canvasText)), `${view}: notation: b = leute[0] as written`)
+        const read = states.find((state) => state.canvasText.includes('print(7)'))
+        // (A tree draws the line as its nodes.)
+        assert.ok(view === 'Baum' ? states.filter((state) => state.readArrows === 1).length === 1 : read && read.readArrows === 1, `${view}: notation: leute[1].wert in one step, read from its row (${states.map((state) => state.readArrows)})`)
+        // 2. Shadowing with +=: as written, a read and a write arrow.
+        await showProgram(page, frame, p88Programs.shadowPlus)
+        states = await objectSteps(frame)
+        seen[`${view}:shadowPlus`] = states.map((state) => JSON.stringify([state.objects.map((object) => object.label), state.writeEnds]))
+        assert.ok(states.slice(1).every((state) => state.canvasText.includes('k1.zaehler += 1')), `${view}: shadowing: the line as written`)
+        const before = states.findIndex((state) => state.writeArrows === 1 && state.readArrows === 1)
+        assert.ok(before >= 0, `${view}: shadowing: a read and a write arrow before the change`)
+        const k1 = (state) => state.texts[state.objects.findIndex((object) => object.key === state.rows['g:k1'])]
+        assert.deepEqual([k1(states[before]), k1(states[before + 1])], ['zaehler: 0 aus Klasse K', 'zaehler: 1'], `${view}: shadowing: k1's row before and after`)
+        // 4. Reads: the element and the entry, none for len(xs).
+        await showProgram(page, frame, p88Programs.reads)
+        states = await objectSteps(frame)
+        assert.equal(states.filter((state) => state.readArrows > 0).length, 2, `${view}: reads: xs[1] and d["a"]`)
+        // 5. Returned objects.
+        await showProgram(page, frame, p88Programs.chain)
+        states = await objectSteps(frame)
+        // (A tree draws the values as its nodes, not in the line.)
+        const shows = (state, line, value) => state.canvasText.includes(view === 'Baum' ? value : line)
+        assert.ok(states.some((state) => shows(state, 'print((●: Knoten).wert)', '(●: Knoten)')), `${view}: chain: (●: Knoten).wert (${JSON.stringify(states.map((state) => state.canvasText.split('\n').filter((line) => line.includes('print(')).join(' | ')))})`)
+        assert.ok(states.some((state) => shows(state, 'print(2)', '2')), `${view}: chain: the value`)
+        await showProgram(page, frame, p88Programs.counter)
+        states = await objectSteps(frame)
+        assert.ok(states.some((state) => shows(state, 'a = (●: Funktion inc)', '(●: Funktion inc)')), `${view}: closure: a = (●: Funktion inc)`)
+        await showProgram(page, frame, p88Programs.dataclass)
+        states = await objectSteps(frame)
+        assert.ok(states.some((state) => shows(state, 'p = ●P(x=1, y=2)', '●P(x=1, y=2)')), `${view}: dataclass: p = ●P(x=1, y=2)`)
+        // 6. A variable's write arrow already comes the step before.
+        await showProgram(page, frame, p88Programs.variable)
+        states = await objectSteps(frame)
+        assert.ok(states[0].lookups > 0, `${view}: x = 5: the arrow to the row before the binding`)
+      }
+      // 9. The same objects and arrows' ends in «Ersetzung».
+      if (views.includes('Ersetzung')) for (const name of ['notation', 'shadowPlus']) {
+        const box = new Set(seen[`Kasten:${name}`])
+        assert.ok(seen[`Ersetzung:${name}`].every((state) => box.has(state)), `${name}: «Ersetzung» shows what «Kasten» shows`)
+      }
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+    await page.close()
+  }
+  await testCase('p88-objects', () => p88Checks('objects with arrows: instances, reads and writes at the element (P88), «Kasten» and «Ersetzung»', ['Kasten', 'Ersetzung']))
+  await testCase('p88-objects-trees', () => p88Checks('objects with arrows: instances, reads and writes at the element (P88), with trees', ['Baum']))
   await testCase('p87-instance-source', async () => {
     // P87 check 4: an instance opens its class's source, on hover; on a
     // touch screen a tap shows it, a second tap or a tap elsewhere hides it.
