@@ -400,6 +400,18 @@ the old value. A read of one element, entry or row (`xs[1]`, `d["a"]`,
 `k.n`) has a grey read arrow from it to its value; a class called by its
 name reads its row `K`, as a function does.
 
+**Methods stepped through (P88).** With the option, a call written in the
+code of a method of the program's class (`k.add(3)`, `self.hilf(x)`,
+`super().__init__(x)`) opens its box like a function's, `self` first
+(`def add(self=●, x=3):`); a class call `K(5)` whose `__init__` is the
+program's opens `__init__`'s box on the new, still empty instance and then
+reads `(●: K)`. Calls Python makes itself (`__repr__` in `print`, `__eq__`,
+`__lt__` in `sorted`, properties) stay one step, and so do a decorated
+method, a generator, a class defined inside a function, a class whose
+methods need name mangling (`self.__x`) and one with a `__new__` or
+metaclass of its own. The class body still runs in real Python. A method
+chosen in «Schritt für Schritt» (`K.add`) runs in one step.
+
 A list, dict, set or instance changed in place (`b.append(3)`, `xs[0] = 1`,
 in a call too) shows its new content in every row that shows it, in the
 step it changes (footer, call boxes, a one-step call's frames), marked as a

@@ -170,6 +170,12 @@ def _glpython_safe_repr(value, limit=160):
     text = value.__name__ if isinstance(value, type) else repr(value)
   except Exception:
     text = "<unrepresentable>"
+    # P88: an instance whose own __repr__ fails (in its __init__, before
+    # the attributes it reads are set) has no readable text either.
+    if _glpython_pointers and _glpython_object_kind(value) == "instance":
+      text = f"(\u25cf: {type(value).__name__})"
+      _glpython_pending_values[text] = value
+      return text
   if type(value) not in (list, tuple, set, frozenset, dict):
     shown = _glpython_shorten_text(text, min(limit, _GLPYTHON_TEXT_LIMIT) if isinstance(value, str) else limit)
   else:
@@ -432,6 +438,11 @@ _glpython_own_classes = {}
 # Where the program's classes are defined (P87): {id: (class, [path, node
 # id of its "class"])}, for the box an instance opens.
 _glpython_class_defs = {}
+# P88: the program's methods the visualizer steps through: {real method's
+# code: (traced function, class it is defined in, real method)}; and the
+# open stepped methods' (class, self), for a super() without arguments.
+_glpython_method_functions = {}
+_glpython_method_stack = []
 # At the error step: the scopes open where the error happened, and those of
 # the frames of a call in one step that failed ((scopes, extra)).
 _glpython_error_roots = None
@@ -2379,10 +2390,32 @@ def _eval_call(node, scope, suppress_none_result=False):
   # P88: an append or extend writes after the list's last element.
   if _glpython_pointers and isinstance(getattr(func, "__self__", None), list) and getattr(func, "__name__", None) in ("append", "extend"):
     _glpython_note_write_part(func.__self__, "end")
+  # P88: super() without arguments in a stepped method, as Python's.
+  if _glpython_pointers and func is super and not args and not kwargs and _glpython_method_stack:
+    owner, instance = _glpython_method_stack[-1]
+    return super(owner, instance)
+  # P88: a stepped method, or a class whose __init__ is stepped: its box.
+  method = _glpython_traced_method(func) if _glpython_pointers else None
+  init = _glpython_traced_init(func) if _glpython_pointers and method is None else None
+  if init is not None and isinstance(node.func, ast.Name) and not getattr(init[0].node, "_glpython_one_step", False):
+    _glpython_record_call_pending(node, node.func.id, scope)
   _glpython_pending_call_node = node
   _glpython_last_call_frame_id = None
   _glpython_last_one_step = None
-  value = func(*args, **kwargs)
+  if method is not None or init is not None:
+    traced, owner, instance = method if method is not None else (init[0], init[1], func.__new__(func))
+    _glpython_method_stack.append((owner, instance))
+    try:
+      result = traced(instance, *args, **kwargs)
+    finally:
+      _glpython_method_stack.pop()
+    if init is not None and result is not None:
+      raise TypeError(f"__init__() should return None, not '{type(result).__name__}'")
+    value = result if method is not None else instance
+    if method is not None:
+      func = traced
+  else:
+    value = func(*args, **kwargs)
   closes_frame_id = _glpython_last_call_frame_id
   one_step_output = _glpython_last_one_step
   _glpython_last_one_step = None
@@ -2722,7 +2755,58 @@ def _exec_classdef(node, scope):
       cls = None
     if isinstance(cls, type):
       _glpython_class_defs[id(cls)] = (cls, [_glpython_current_path, node._glpython_id])
+      if scope.kind == "module":
+        _glpython_register_methods(node, cls, scope)
   _glpython_record(node, "exec", f"class {node.name}", None, _glpython_current_func(), _glpython_snapshot_locals(scope))
+
+# P88: the methods of a class defined at a module's top level that the
+# visualizer steps through - a plain "def" in the class body (no decorator,
+# no generator), unless a method needs Python's name mangling ("__x"). The
+# class body ran in real Python; each method gets a traced function of its
+# own "def", with the real one's defaults and name.
+def _glpython_mangled(node):
+  for child in ast.walk(node):
+    name = child.attr if isinstance(child, ast.Attribute) else child.id if isinstance(child, ast.Name) else None
+    if isinstance(name, str) and name.startswith("__") and not name.endswith("__"):
+      return True
+  return False
+
+def _glpython_register_methods(node, cls, scope):
+  if _glpython_mangled(node):
+    return
+  for statement in node.body:
+    if not isinstance(statement, ast.FunctionDef) or statement.decorator_list or _glpython_is_generator(statement):
+      continue
+    real = vars(cls).get(statement.name)
+    code = getattr(real, "__code__", None)
+    if not isinstance(real, _glpython_types.FunctionType) or code.co_name != statement.name or code.co_firstlineno != statement.lineno:
+      continue
+    traced = _GlpythonFunction(statement, scope, name=statement.name, defaults=(real.__defaults__ or (), real.__kwdefaults__ or {}))
+    traced._glpython_qualname = traced.__qualname__ = real.__qualname__
+    _glpython_method_functions[code] = (traced, cls, real)
+
+# P88: a call written in the code that steps into a method: a bound method
+# of the program's class whose method is stepped, as (traced function, the
+# class it is defined in, self); None for any other callable.
+def _glpython_traced_method(func):
+  if not isinstance(func, _glpython_types.MethodType) or isinstance(func.__self__, type):
+    return None
+  known = _glpython_method_functions.get(getattr(func.__func__, "__code__", None))
+  if known is None or known[2] is not func.__func__:
+    return None
+  return known[0], known[1], func.__self__
+
+# P88: the stepped __init__ a class call runs, if Python would create the
+# instance the plain way (no __new__ or metaclass of its own).
+def _glpython_traced_init(cls):
+  if not isinstance(cls, type) or type(cls) is not type or not _glpython_is_own_class(cls) or cls.__new__ is not object.__new__:
+    return None
+  for klass in cls.__mro__:
+    if "__init__" in vars(klass):
+      init = vars(klass)["__init__"]
+      known = _glpython_method_functions.get(getattr(init, "__code__", None))
+      return known if known is not None and known[2] is init else None
+  return None
 
 def _exec_import(node, scope):
   _glpython_fallback_exec(node, scope)
@@ -3413,6 +3497,8 @@ def _glpython_trace_program(main_path, sources, fill_scope, report_value=False, 
   _glpython_pending_values.clear()
   _glpython_own_classes.clear()
   _glpython_class_defs.clear()
+  _glpython_method_functions.clear()
+  _glpython_method_stack.clear()
   _glpython_defining_file = "/" + main_path
 
   if "/" not in sys.path:

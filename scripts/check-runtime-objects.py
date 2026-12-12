@@ -292,7 +292,7 @@ def steps_of(source):
 result, steps = steps_of("class K:\n    def __init__(self, wert):\n        self.wert = wert\n\nk1 = K(5)\nleute = [k1, K(7)]\nb = leute[0]\nprint(leute[1].wert)\n")
 expect("notation: the output", result["output"], "7\n")
 expect("notation: no address", any("0x" in json.dumps(step) for step in result["trace"]), False)
-expect("notation: K(5)", [(text, extra.get("lookupName")) for line, kind, text, extra in steps if line == 5 and kind == "eval"], [("(\u25cf: K)", "K")])
+expect("notation: K(5)", [(kind, text, extra.get("lookupName")) for line, kind, text, extra in steps if line == 5 and kind in ("eval", "call-pending")], [("call-pending", None, "K"), ("eval", "(\u25cf: K)", None)])
 expect("notation: b = leute[0], no step before the binding", [kind for line, kind, _, _ in steps if line == 7], ["exec"])
 leute = [description for description in objects_at(result, len(result["trace"]) - 1).items() if description[1]["kind"] == "instance"]
 expect("notation: leute[1].wert in one step", [(text, extra.get("reads")) for line, kind, text, extra in steps if line == 8 and kind == "eval"][0], ("7", [[leute[1][0], "attr:wert"]]))
@@ -308,6 +308,23 @@ result, steps = steps_of("class K:\n    zaehler = 0\n\nk1 = K()\nk1.zaehler += 1
 expect("augmented: the target as written, one step", [(kind, extra.get("writeParts"), extra.get("writeReads")) for line, kind, _, extra in steps if line == 5], [("exec", {"object#1": "end"}, [["object#1", "attr:zaehler"]])])
 result, steps = steps_of("xs = [0, 0]\nd = {}\nclass P:\n    pass\nk = P()\nxs.append(1)\nxs[0] = 1\nxs += [1]\ndel xs[0]\nd['a'] = 1\nk.n = 1\nd['a'] = 2\nk.n = 2\ndel d['a']\ndel k.n\n")
 expect("write parts", [list(extra["writeParts"].values())[0] for _, _, _, extra in steps if extra.get("writeParts")], ["end", "index:0", "end", "index:0", "end", "end", "key:'a'", "attr:n", "key:'a'", "attr:n"])
+
+# P88: methods stepped through: a box per method call written in the code,
+# self first, the empty instance from __init__'s first step; super() opens
+# the base's box; Python's own calls and the option off stay one step.
+konto = "class Konto:\n    def __init__(self, stand):\n        self.stand = stand\n\n    def einzahlen(self, betrag):\n        self.stand = self.stand + betrag\n        return self.stand\n\nk = Konto(10)\nn = k.einzahlen(5)\nprint(n)\n"
+result = trace(konto, True)
+enters = [step for step in result["trace"] if step["kind"] == "call-enter"]
+expect("methods: the boxes", [(step["func"], step["line"]) for step in enters], [("__init__", 9), ("einzahlen", 10)])
+expect("methods: self first, one object", [[annotation[:2] + annotation[4:] for annotation in step["paramAnnotations"]] for step in enters], [[[enters[0]["paramAnnotations"][0][0], "=(\u25cf: Konto)", "object#1"], [enters[0]["paramAnnotations"][1][0], "=10"]], [[enters[1]["paramAnnotations"][0][0], "=(\u25cf: Konto)", "object#1"], [enters[1]["paramAnnotations"][1][0], "=5"]]])
+expect("methods: empty from __init__'s first step", objects_at(result, enters[0]["step"]).get("object#1", {}).get("items"), [])
+expect("methods: the output", result["output"], "15\n")
+expect("methods: none with the option off", [step["func"] for step in trace(konto, False)["trace"] if step["kind"] == "call-enter"], [])
+result = trace("class A:\n    def __init__(self, x):\n        self.x = x\n\nclass B(A):\n    def __init__(self, x):\n        super().__init__(x)\n\n    def __repr__(self):\n        return f'B({self.x})'\n\n    def __eq__(self, other):\n        return self.x == other.x\n\nb = B(1)\nprint(b)\nprint(b == b)\n", True)
+enters = [step for step in result["trace"] if step["kind"] == "call-enter"]
+expect("super: B.__init__, then A.__init__ inside it", [(step["func"], step["parentFrameId"] == enters[0]["frameId"] if index else True) for index, step in enumerate(enters)], [("__init__", True), ("__init__", True)])
+expect("super: one object", {step["paramAnnotations"][0][4] for step in enters}, {"object#1"})
+expect("super: __repr__ and __eq__ in one step", result["output"], "B(1)\nTrue\n")
 
 if failures:
     print("\n".join(failures))

@@ -3247,6 +3247,8 @@ try {
     kept: 'xs = []\nfor i in range(4):\n    xs.append(i)\n',
     // P86
     append: 'xs = [0]\nxs.append([1])\n',
+    // P88 check 7
+    konto: 'class Konto:\n    def __init__(self, stand):\n        self.stand = stand\n\n    def einzahlen(self, betrag):\n        self.stand = self.stand + betrag\n        return self.stand\n\nk = Konto(10)\nn = k.einzahlen(5)\nprint(n)\n',
     returned: 'def neu():\n    zahlen = [1, 2]\n    return zahlen\n\nprint(neu())\n',
     klass: 'class K:\n    items = []\n\nk1 = K()\nk2 = K()\nk1.items.append(1)\nprint(k2.items)\n',
     tuple: 't = ([1], 2)\n',
@@ -3764,6 +3766,47 @@ try {
     }
     await page.close()
   }
+  // P88 item 6: stepping into the program's methods.
+  const p88MethodChecks = async (label, views) => {
+    const page = await openEmbed({}, '?features=visualize,tree&cap=900')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const frame = page.frameLocator('#embed')
+    try {
+      await showProgram(page, frame, p88Programs.variable)
+      await setObjects(frame, true)
+      for (const view of views) {
+        await showView(frame, view)
+        const shows = (state, line, value) => state.canvasText.includes(view === 'Baum' ? value : line)
+        // 7. __init__'s box with the empty «Konto», then einzahlen's.
+        await showProgram(page, frame, objectPrograms.konto)
+        let states = await objectSteps(frame)
+        const init = states.findIndex((state) => state.canvasText.includes('def __init__(self=●, stand=10):'))
+        assert.ok(init >= 0, `${view}: methods: __init__'s header`)
+        assert.deepEqual(states[init].objects.map((object) => [object.label, states[init].texts[states[init].objects.indexOf(object)]]), [['Konto', '']], `${view}: methods: the empty «Konto» from the box's first step`)
+        const write = writeSteps(states).find((step) => step.source === 'self.stand' || view === 'Baum')
+        assert.ok(write, `${view}: methods: a write arrow for self.stand = stand`)
+        assert.ok(states.some((state) => shows(state, 'k = (●: Konto)', '(●: Konto)')), `${view}: methods: k = (●: Konto)`)
+        const call = states.findIndex((state) => state.canvasText.includes('def einzahlen(self=●, betrag=5):'))
+        assert.ok(call > init, `${view}: methods: einzahlen's header`)
+        assert.ok(states.slice(call).some((state) => state.readArrows > 0), `${view}: methods: self.stand read from the row`)
+        assert.ok(states.some((state) => shows(state, 'n = 15', '15')), `${view}: methods: n = 15`)
+        assert.ok((await frame.locator('.console').innerText()).includes('15'), `${view}: methods: the output`)
+        // 8. super(): B.__init__ and, inside it, A.__init__, one object;
+        // __repr__ and __eq__ in one step.
+        await showProgram(page, frame, 'class A:\n    def __init__(self, x):\n        self.x = x\n\nclass B(A):\n    def __init__(self, x):\n        super().__init__(x)\n\n    def __repr__(self):\n        return f"B({self.x})"\n\n    def __eq__(self, other):\n        return self.x == other.x\n\nb = B(1)\nprint(b)\nprint(b == b)\n')
+        states = await objectSteps(frame)
+        assert.ok(states.some((state) => state.canvasText.split('def __init__(self=●, x=1):').length === 3 && state.objects.length === 1), `${view}: super: both boxes, one object`)
+        assert.ok(states.every((state) => !state.canvasText.includes('def __repr__(self=') && !state.canvasText.includes('def __eq__(self=')), `${view}: super: __repr__ and __eq__ in one step`)
+      }
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+    await page.close()
+  }
+  await testCase('p88-methods', () => p88MethodChecks('objects with arrows: stepping into methods (P88), «Kasten» and «Ersetzung»', ['Kasten', 'Ersetzung']))
+  await testCase('p88-methods-trees', () => p88MethodChecks('objects with arrows: stepping into methods (P88), with trees', ['Baum']))
   await testCase('p88-objects', () => p88Checks('objects with arrows: instances, reads and writes at the element (P88), «Kasten» and «Ersetzung»', ['Kasten', 'Ersetzung']))
   await testCase('p88-objects-trees', () => p88Checks('objects with arrows: instances, reads and writes at the element (P88), with trees', ['Baum']))
   await testCase('p87-instance-source', async () => {
@@ -3887,7 +3930,7 @@ try {
     const count = async () => Number(await frame.locator('.visualizer-scrubber').getAttribute('max')) + 2
     try {
       let first = true
-      for (const [name, view] of [['shared', 'Kasten'], ['grid', 'Kasten'], ['grid', 'Ersetzung'], ['grid', 'Baum'], ['nonlocal', 'Kasten'], ['gone', 'Kasten']]) {
+      for (const [name, view] of [['shared', 'Kasten'], ['grid', 'Kasten'], ['grid', 'Ersetzung'], ['grid', 'Baum'], ['nonlocal', 'Kasten'], ['gone', 'Kasten'], ['konto', 'Kasten'], ['konto', 'Ersetzung']]) {
         const what = `${name} in ${view}`
         await showProgram(page, frame, objectPrograms[name])
         await showView(frame, view)
@@ -3912,8 +3955,10 @@ try {
         assert.equal(await settled(), seen[steps - 1], `${what}, the last step`)
         await button('Erster Schritt').click()
         assert.equal(await settled(), seen[0], `${what}, the first step`)
-        // The option off and on again: traced again, the same step.
-        const index = Math.max(1, Math.floor(steps / 2))
+        // The option off and on again: traced again, the same step. Konto's
+        // middle step is inside a method, which only the option steps
+        // through (P88), so it's checked at a step of the module.
+        const index = name === 'konto' ? 1 : Math.max(1, Math.floor(steps / 2))
         await frame.locator('.visualizer-scrubber').fill(String(index - 1))
         await settled()
         await setObjects(frame, false)
