@@ -384,6 +384,22 @@ the step (`writes`, `writeNodeId`). An augmented assignment works in place
 as in Python, and `del` of an element, slice or attribute is a step of its
 own.
 
+**Instances in the code, arrows at the element (P88).** With the option,
+an instance whose Python text is only its address reads `(●: K)` on a line
+(a function kept as an object `(●: Funktion inc)`), inside a list or tuple
+too; one the step doesn't show reads `(K)`. A readable text stays (a
+dataclass `●P(x=1, y=2)`). A name or a chain of names, attributes and
+subscripts through an instance is one step to its value (`leute[1].wert`
+-> `7`) and none where it ends in an instance (`b = leute[0]` stays); a
+parameter holding one reads `p=●` in its box's header. The left side of an
+assignment stays as written (`k1.zaehler += 1`). A write arrow comes in the
+step before the change and ends at the element, entry or row that changes
+(or after the content, for a new one; at the box where the operation
+doesn't say); `+=` on an attribute or element also has a read arrow from
+the old value. A read of one element, entry or row (`xs[1]`, `d["a"]`,
+`k.n`) has a grey read arrow from it to its value; a class called by its
+name reads its row `K`, as a function does.
+
 A list, dict, set or instance changed in place (`b.append(3)`, `xs[0] = 1`,
 in a call too) shows its new content in every row that shows it, in the
 step it changes (footer, call boxes, a one-step call's frames), marked as a

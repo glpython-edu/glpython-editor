@@ -97,6 +97,13 @@ def _glpython_shorten_text(text, limit):
 def _glpython_abbreviated_repr(value, level, depth, active):
   most, head, leaf_limit = level
   kind = type(value)
+  # P88: an object whose Python text says only where it is reads "(●: K)",
+  # its "●" one of the step's valueMarks.
+  if _glpython_pointers:
+    label = _glpython_plain_label(value)
+    if label is not None:
+      _glpython_repr_objects.append(_glpython_object_key(value))
+      return f"(\u25cf: {label})"
   # A function in a list reads as its name too (P82), marked for
   # _glpython_unmark with the function it is.
   if isinstance(value, _GLPYTHON_FUNCTION_TYPES + (_GlpythonFunction,)) and isinstance(getattr(value, "__name__", None), str):
@@ -140,6 +147,15 @@ def _glpython_abbreviated_repr(value, level, depth, active):
   return f"{{{inner}}}" if kind is set else f"frozenset({{{inner}}})"
 
 def _glpython_safe_repr(value, limit=160):
+  # P88: an instance (or a function kept as an object) whose Python text
+  # says only where it is reads "(●: K)" ("\x04": «Funktion», in the UI's
+  # language).
+  if _glpython_pointers:
+    label = _glpython_plain_label(value)
+    if label is not None:
+      text = f"(\u25cf: {label})"
+      _glpython_pending_values[text] = value
+      return text
   # A function reads as its name (P81), its step says which one it is
   # (valueFunction, for the box that explains it).
   key = _glpython_function_key(value)
@@ -159,14 +175,24 @@ def _glpython_safe_repr(value, limit=160):
   else:
     shown = None
     ranges = []
+    marks = []
+    if _glpython_pointers:
+      # No addresses: the full text written as the shown one is.
+      _glpython_repr_keys.clear()
+      _glpython_repr_objects.clear()
+      text = _glpython_unmark(_glpython_abbreviated_repr(value, (10 ** 9, 10 ** 9, None), 0, set()))[0]
     for level in _GLPYTHON_ABBREVIATION_LEVELS:
       _glpython_repr_keys.clear()
+      _glpython_repr_objects.clear()
       candidate, ranges = _glpython_unmark(_glpython_abbreviated_repr(value, level, 0, set()))
       if len(candidate) <= limit:
         shown = candidate
+        marks = list(_glpython_repr_objects)
         break
     if shown is None:
       shown, ranges = text[: limit - 1] + "…", []
+    if marks:
+      _glpython_pending_marks[shown] = marks
     if ranges:
       # Its functions by name in the full text as well.
       _glpython_repr_keys.clear()
@@ -284,6 +310,10 @@ _glpython_pending_functions = {}
 # function key], ...]}, for the next recorded step's "functionTexts".
 _glpython_pending_function_texts = {}
 _glpython_repr_keys = []
+# P88: the objects written "(●: K)" in a text, in order, as it is made; and
+# by shown text since the last recorded step, for its "valueMarks".
+_glpython_repr_objects = []
+_glpython_pending_marks = {}
 
 # A text with its functions' marks taken out, and where they were.
 def _glpython_unmark(text):
@@ -510,6 +540,50 @@ def _glpython_object_kind(value):
     return "set"
   if isinstance(value, (_GlpythonFunction, _glpython_types.FunctionType)) and (_glpython_closure_cells(value) or _glpython_function_defaults(value)):
     return "function"
+  return None
+
+# P88: what "(●: K)" names for a value whose Python text is only its
+# address ("<__main__.K object at 0x…>"): an instance of the program's
+# class without a __repr__ of its own (its class's name), a function kept as
+# an object ("\x04" and its name); None for every other value.
+def _glpython_plain_label(value):
+  kind = _glpython_object_kind(value)
+  if kind == "instance":
+    return type(value).__name__ if type(value).__repr__ is object.__repr__ else None
+  if kind == "function":
+    name = getattr(value, "__name__", None)
+    return "\x04" + (name if isinstance(name, str) else "?")
+  return None
+
+# P88: where a change in place or a read lands in an object - "index:<i>",
+# "key:<the key's text>", "attr:<name>", "end" (a new element, entry or row)
+# - noted while the step runs, by the object ({id: (object, part)}).
+_glpython_pending_write_parts = {}
+_glpython_pending_write_reads = []
+
+def _glpython_note_write_part(obj, part):
+  if _glpython_pointers and not _glpython_muted and _glpython_object_kind(obj) is not None:
+    _glpython_pending_write_parts.setdefault(id(obj), (obj, part))
+
+def _glpython_part_of(obj, index=None, attr=None, adding=False):
+  if attr is not None:
+    if isinstance(obj, type):
+      return f"attr:{attr}"
+    own = getattr(obj, "__dict__", None)
+    if adding and not (isinstance(own, dict) and attr in own):
+      return "end"
+    return f"attr:{attr}"
+  if isinstance(obj, list) and type(index) is int:
+    position = index + len(obj) if index < 0 else index
+    return f"index:{position}" if 0 <= position < len(obj) else None
+  if isinstance(obj, dict):
+    try:
+      present = index in obj
+    except TypeError:
+      return None
+    if adding and not present:
+      return "end"
+    return f"key:{_glpython_pointer_text(index, 30)}" if present else None
   return None
 
 def _glpython_object_children(value, kind):
@@ -781,6 +855,8 @@ def _glpython_finish_objects(steps):
     entry.pop("objects", None)
     raw_writes = entry.pop("_writes", ())
     write_node = entry.pop("_writeNode", None)
+    write_parts = entry.pop("_writeParts", None) or {}
+    write_reads = entry.pop("_writeReads", None) or []
     latest.update(raw)
     if index in starting or index - 1 in ending:
       active.update(starting.get(index, ()))
@@ -804,6 +880,21 @@ def _glpython_finish_objects(steps):
     if writes and write_node is not None:
       entry["writes"] = writes
       entry["writeNodeId"] = write_node
+      # P88: where in each object, and the old value an augmented
+      # assignment reads (drawn the step before, with the write arrows).
+      parts = {key: write_parts[key] for key in writes if key in write_parts}
+      if parts:
+        entry["writeParts"] = parts
+    reads = [read for read in write_reads if read[0] in shown_set]
+    if reads:
+      entry["writeReads"] = reads
+    # A read of one element, entry or row (P88), of an object shown.
+    if "reads" in entry:
+      kept = [read for read in entry["reads"] if read[0] in now_set]
+      if kept:
+        entry["reads"] = kept
+      else:
+        del entry["reads"]
     shown, shown_set = now, now_set
 
 # ---------------------------------------------------------------------------
@@ -1200,6 +1291,7 @@ def _glpython_append_step(entry):
   if _glpython_pointers:
     global _glpython_error_roots
     _glpython_pending_values.clear()
+    _glpython_pending_marks.clear()
     scopes, extra = _glpython_error_roots if _glpython_error_roots is not None else (None, ())
     _glpython_error_roots = None
     _glpython_attach_objects(entry, scopes, extra)
@@ -1292,6 +1384,15 @@ def _glpython_record(node, kind, label, value_text=None, func_name="<module>", e
     elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
       target = node.target
     entry["_writeNode"] = getattr(target, "_glpython_id", None)
+  if _glpython_pointers:
+    if value_text is not None and value_text in _glpython_pending_marks:
+      entry["valueMarks"] = _glpython_pending_marks[value_text]
+    if _glpython_pending_write_parts:
+      entry["_writeParts"] = {_glpython_object_key(obj): part for obj, part in _glpython_pending_write_parts.values() if part is not None}
+      _glpython_pending_write_parts.clear()
+    if _glpython_pending_write_reads:
+      entry["_writeReads"] = [[_glpython_object_key(obj), part] for obj, part in _glpython_pending_write_reads if part is not None]
+      _glpython_pending_write_reads.clear()
   # Which object a value shown is (P83), and what the statement still shows.
   if _glpython_pointers and kind != "error":
     value = _glpython_pending_values.get(value_text, _GLPYTHON_EMPTY) if value_text is not None and kind != "branch" else _GLPYTHON_EMPTY
@@ -1753,6 +1854,9 @@ def _eval_name(node, scope):
   # name isn't first replaced by the whole list (see _glpython_indexed).
   if getattr(node, "_glpython_indexed", False):
     return value
+  # P88: a name of an instance stays as written ("f(k1)", "b = k1").
+  if _glpython_pointers and _glpython_plain_label(value) is not None:
+    return value
   value_text = None if _glpython_is_uninteresting_for_substitution(value) else _glpython_safe_repr(value)
   _glpython_record(node, "eval", node.id, value_text, _glpython_current_func())
   return value
@@ -1872,19 +1976,33 @@ def _eval_dict(node, scope):
         entries += 1
   return _glpython_record_display(node, result, entries is None or len(result) < entries)
 
+# P88: a chain of names, attributes and subscripts through an instance is
+# one step to its value ("leute[0].wert" -> 5), and none where it ends in an
+# instance ("b = leute[0]"); its step notes the element, entry or row read.
+def _glpython_read_extra(target, index=None, attr=None):
+  if not _glpython_pointers or _glpython_object_kind(target) is None:
+    return None
+  part = _glpython_part_of(target, index=index, attr=attr)
+  return {"reads": [[_glpython_object_key(target), part]]} if part is not None else None
+
 def _eval_attribute(node, scope):
   target = _glpython_eval(node.value, scope)
   value = getattr(target, node.attr)
+  if _glpython_pointers and _glpython_plain_label(value) is not None:
+    return value
   value_text = None if _glpython_is_uninteresting_for_substitution(value) else _glpython_safe_repr(value)
-  _glpython_record(node, "eval", f"{_glpython_safe_repr(target, 30)}.{node.attr}", value_text, _glpython_current_func())
+  extra = _glpython_read_extra(target, attr=node.attr) if value_text is not None else None
+  _glpython_record(node, "eval", f"{_glpython_safe_repr(target, 30)}.{node.attr}", value_text, _glpython_current_func(), extra=extra)
   return value
 
 def _eval_subscript(node, scope):
   target = _glpython_eval(node.value, scope)
   index = _glpython_eval(node.slice, scope)
   value = target[index]
+  if _glpython_pointers and _glpython_plain_label(value) is not None:
+    return value
   target_text = node.value.id if isinstance(node.value, ast.Name) else _glpython_safe_repr(target, 30)
-  _glpython_record(node, "eval", f"{target_text}[{_glpython_safe_repr(index, 20)}]", _glpython_safe_repr(value), _glpython_current_func())
+  _glpython_record(node, "eval", f"{target_text}[{_glpython_safe_repr(index, 20)}]", _glpython_safe_repr(value), _glpython_current_func(), extra=_glpython_read_extra(target, index=index))
   return value
 
 def _eval_slice(node, scope):
@@ -2258,6 +2376,9 @@ def _eval_call(node, scope, suppress_none_result=False):
   # locals-panel row to point an arrow at).
   if isinstance(func, _GlpythonFunction) and isinstance(node.func, ast.Name) and not getattr(func.node, "_glpython_one_step", False):
     _glpython_record_call_pending(node, node.func.id, scope)
+  # P88: an append or extend writes after the list's last element.
+  if _glpython_pointers and isinstance(getattr(func, "__self__", None), list) and getattr(func, "__name__", None) in ("append", "extend"):
+    _glpython_note_write_part(func.__self__, "end")
   _glpython_pending_call_node = node
   _glpython_last_call_frame_id = None
   _glpython_last_one_step = None
@@ -2281,6 +2402,11 @@ def _eval_call(node, scope, suppress_none_result=False):
   # where to where in the output, for its step.
   if one_step_output is not None and one_step_output < _glpython_stdout_len:
     return_info = {**(return_info or {}), "oneStep": {"output": [one_step_output, _glpython_stdout_len]}}
+  # P88: a class of the program called by its name reads its row first, as
+  # a function's call does (the UI's arrow from the row "K").
+  if _glpython_pointers and isinstance(func, type) and isinstance(node.func, ast.Name) and _glpython_is_own_class(func) and closes_frame_id is None:
+    name = node.func.id
+    return_info = {**(return_info or {}), "lookupName": name, "lookupFrameId": _glpython_frame_stack[-1] if (scope.kind == "function" and (name in scope.vars or name in scope.free)) else 0}
   _glpython_record(node, "eval", f"{callee_name}(...)", value_text, _glpython_current_func(), closes_frame_id=closes_frame_id, extra=return_info)
   return value
 
@@ -2345,14 +2471,23 @@ def _glpython_assign_target(target, value, scope):
       for element, item in zip(after, values[len(values) - tail_count:]):
         _glpython_assign_target(element, item, scope)
   elif isinstance(target, ast.Attribute):
-    obj = _glpython_eval(target.value, scope)
+    obj = _glpython_target_eval(target.value, scope)
+    _glpython_note_write_part(obj, _glpython_part_of(obj, attr=target.attr, adding=True))
     setattr(obj, target.attr, value)
   elif isinstance(target, ast.Subscript):
-    obj = _glpython_eval(target.value, scope)
-    index = _glpython_eval(target.slice, scope)
+    obj = _glpython_target_eval(target.value, scope)
+    index = _glpython_target_eval(target.slice, scope)
+    _glpython_note_write_part(obj, _glpython_part_of(obj, index=index, adding=True))
     obj[index] = value
   else:
     raise NotImplementedError(f"unsupported assignment target: {type(target).__name__}")
+
+# P88: an assignment's target stays as written, with objects: what it
+# names is evaluated without steps.
+def _glpython_target_eval(node, scope):
+  if _glpython_pointers and not _glpython_muted:
+    return _glpython_in_one_step(lambda: _glpython_eval(node, scope))
+  return _glpython_eval(node, scope)
 
 def _exec_assign(node, scope):
   value = _glpython_eval(node.value, scope)
@@ -2362,10 +2497,35 @@ def _exec_assign(node, scope):
   _glpython_record(node, "exec", f"{names} = {_glpython_safe_repr(value)}", None, _glpython_current_func(), _glpython_snapshot_locals(scope))
 
 def _exec_augassign(node, scope):
+  target = node.target
+  if _glpython_pointers and isinstance(target, (ast.Attribute, ast.Subscript)):
+    # P88: the target stays as written; the old value is read once, where
+    # it is (a row, an element, an entry), and the new one goes there.
+    obj = _glpython_target_eval(target.value, scope)
+    index = _glpython_target_eval(target.slice, scope) if isinstance(target, ast.Subscript) else None
+    current = getattr(obj, target.attr) if isinstance(target, ast.Attribute) else obj[index]
+    if not _glpython_muted and _glpython_object_kind(obj) is not None:
+      _glpython_pending_write_reads.append((obj, _glpython_part_of(obj, index=index, attr=getattr(target, "attr", None))))
+    right = _glpython_eval(node.value, scope)
+    op_func = _GLPYTHON_INPLACE_OPS.get(type(node.op))
+    new_value = op_func(current, right)
+    if isinstance(current, list) and new_value is current:
+      _glpython_note_write_part(current, "end")
+    if isinstance(target, ast.Attribute):
+      _glpython_note_write_part(obj, _glpython_part_of(obj, attr=target.attr, adding=True))
+      setattr(obj, target.attr, new_value)
+    else:
+      _glpython_note_write_part(obj, _glpython_part_of(obj, index=index, adding=True))
+      obj[index] = new_value
+    symbol = _GLPYTHON_OP_SYMBOLS.get(type(node.op), "?")
+    _glpython_record(node, "exec", f"{_glpython_node_source(target)} {symbol}= {_glpython_safe_repr(right)}", _glpython_safe_repr(new_value), _glpython_current_func(), _glpython_snapshot_locals(scope))
+    return
   current = _glpython_eval(node.target, scope) if not isinstance(node.target, ast.Name) else scope.get(node.target.id)
   right = _glpython_eval(node.value, scope)
   op_func = _GLPYTHON_INPLACE_OPS.get(type(node.op))
   new_value = op_func(current, right) if op_func else _glpython_fallback_eval(ast.BinOp(left=ast.Constant(value=current), op=node.op, right=ast.Constant(value=right), lineno=node.lineno, col_offset=node.col_offset, end_lineno=node.end_lineno, end_col_offset=node.end_col_offset), scope)
+  if isinstance(current, list) and new_value is current:
+    _glpython_note_write_part(current, "end")
   _glpython_assign_target(node.target, new_value, scope)
   symbol = _GLPYTHON_OP_SYMBOLS.get(type(node.op), "?")
   _glpython_record(node, "exec", f"{_glpython_node_source(node.target)} {symbol}= {_glpython_safe_repr(right)}", _glpython_safe_repr(new_value), _glpython_current_func(), _glpython_snapshot_locals(scope))
@@ -2691,11 +2851,13 @@ def _glpython_delete_target(target, scope):
     for element in target.elts:
       _glpython_delete_target(element, scope)
   elif isinstance(target, ast.Attribute):
-    obj = _glpython_eval(target.value, scope)
+    obj = _glpython_target_eval(target.value, scope)
+    _glpython_note_write_part(obj, _glpython_part_of(obj, attr=target.attr))
     delattr(obj, target.attr)
   elif isinstance(target, ast.Subscript):
-    obj = _glpython_eval(target.value, scope)
-    index = _glpython_eval(target.slice, scope)
+    obj = _glpython_target_eval(target.value, scope)
+    index = _glpython_target_eval(target.slice, scope)
+    _glpython_note_write_part(obj, _glpython_part_of(obj, index=index))
     del obj[index]
   else:
     raise NotImplementedError(f"unsupported del target: {type(target).__name__}")

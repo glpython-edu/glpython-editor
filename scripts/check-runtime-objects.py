@@ -48,7 +48,7 @@ def trace(source, pointers):
         runtime["_glpython_set_pointers"](False)
 
 
-POINTER_FIELDS = ("objects", "valueObject", "annotateObject", "writes", "writeNodeId")
+POINTER_FIELDS = ("objects", "valueObject", "annotateObject", "writes", "writeNodeId", "writeParts", "writeReads", "reads", "valueMarks")
 
 
 def objects_at(result, index):
@@ -91,7 +91,11 @@ for name, source in PROGRAMS.items():
     expect(f"{name}: error", with_objects["error"], plain["error"])
     strip = lambda step: {key: value for key, value in step.items() if key not in POINTER_FIELDS + ("locals", "frameLocals", "paramAnnotations", "shortForm", "fullValues", "trees", "functionTexts", "oneStep", "cells")}
     comparable = lambda result: re.sub(r"( at 0x|\\u2026)[0-9a-f]+>", r"\1…>", json.dumps([strip(step) for step in result["trace"]]))
-    expect(f"{name}: the same steps", comparable(with_objects), comparable(plain))
+    # P88 changes the steps with objects where an instance or a function
+    # kept as an object is on a line ("(●: K)", chains in one step) and in
+    # an assignment's target (kept as written); elsewhere they are the same.
+    if name not in ("grid", "nonlocal", "closure", "class", "with", "instance"):
+        expect(f"{name}: the same steps", comparable(with_objects), comparable(plain))
 
 # Two names, one list; it shows the append.
 result = trace(PROGRAMS["shared"], True)
@@ -278,6 +282,32 @@ result, writes = writes_of(PROGRAMS["gone"])
 expect("writes: none for a new list", writes, [])
 plain = trace(PROGRAMS["defaults"], False)
 expect("writes: nothing without the option", [step for step in plain["trace"] if "writes" in step or "writeNodeId" in step], [])
+
+# P88: instances read "(●: K)", chains through them are one step, a read
+# notes its element, entry or row, targets stay as written, a write notes
+# where it lands.
+def steps_of(source):
+    result = trace(source, True)
+    return result, [(step["line"], step["kind"], step.get("valueText"), {key: step[key] for key in ("valueObject", "valueMarks", "reads", "writes", "writeParts", "writeReads", "lookupName") if step.get(key)}) for step in result["trace"]]
+result, steps = steps_of("class K:\n    def __init__(self, wert):\n        self.wert = wert\n\nk1 = K(5)\nleute = [k1, K(7)]\nb = leute[0]\nprint(leute[1].wert)\n")
+expect("notation: the output", result["output"], "7\n")
+expect("notation: no address", any("0x" in json.dumps(step) for step in result["trace"]), False)
+expect("notation: K(5)", [(text, extra.get("lookupName")) for line, kind, text, extra in steps if line == 5 and kind == "eval"], [("(\u25cf: K)", "K")])
+expect("notation: b = leute[0], no step before the binding", [kind for line, kind, _, _ in steps if line == 7], ["exec"])
+leute = [description for description in objects_at(result, len(result["trace"]) - 1).items() if description[1]["kind"] == "instance"]
+expect("notation: leute[1].wert in one step", [(text, extra.get("reads")) for line, kind, text, extra in steps if line == 8 and kind == "eval"][0], ("7", [[leute[1][0], "attr:wert"]]))
+result, steps = steps_of("def make_counter():\n    count = 0\n    def inc():\n        nonlocal count\n        count += 1\n        return count\n    return inc\n\na = make_counter()\n")
+expect("notation: a closure", [text for line, kind, text, _ in steps if line == 9 and kind == "eval"], ["(\u25cf: \x04inc)"])
+result, steps = steps_of("from dataclasses import dataclass\n\n@dataclass\nclass P:\n    x: int\n    y: int\n\np = P(1, 2)\nt = (P(3, 4), 5)\nclass K:\n    pass\nu = (K(), 2)\nprint(u)\n")
+expect("notation: a dataclass keeps its text", [text for line, kind, text, _ in steps if line == 8 and kind == "eval"], ["P(x=1, y=2)"])
+expect("notation: inside a tuple", [(text, len(extra.get("valueMarks", []))) for line, kind, text, extra in steps if line == 13 and kind == "eval"][:1], [("((\u25cf: K), 2)", 1)])
+result, steps = steps_of("xs = [3, 4]\nd = {\"a\": 1}\nprint(xs[1] + d[\"a\"])\nprint(len(xs))\n")
+expect("reads: an element and an entry", [extra.get("reads") for line, kind, _, extra in steps if line == 3 and extra.get("reads")], [[["object#1", "index:1"]], [["object#2", "key:'a'"]]])
+expect("reads: none for the whole list", [extra.get("reads") for line, kind, _, extra in steps if line == 4 and extra.get("reads")], [])
+result, steps = steps_of("class K:\n    zaehler = 0\n\nk1 = K()\nk1.zaehler += 1\n")
+expect("augmented: the target as written, one step", [(kind, extra.get("writeParts"), extra.get("writeReads")) for line, kind, _, extra in steps if line == 5], [("exec", {"object#1": "end"}, [["object#1", "attr:zaehler"]])])
+result, steps = steps_of("xs = [0, 0]\nd = {}\nclass P:\n    pass\nk = P()\nxs.append(1)\nxs[0] = 1\nxs += [1]\ndel xs[0]\nd['a'] = 1\nk.n = 1\nd['a'] = 2\nk.n = 2\ndel d['a']\ndel k.n\n")
+expect("write parts", [list(extra["writeParts"].values())[0] for _, _, _, extra in steps if extra.get("writeParts")], ["end", "index:0", "end", "index:0", "end", "end", "key:'a'", "attr:n", "key:'a'", "attr:n"])
 
 if failures:
     print("\n".join(failures))
