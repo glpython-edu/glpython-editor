@@ -397,8 +397,10 @@ step before the change and ends at the element, entry or row that changes
 (or after the content, for a new one; at the box where the operation
 doesn't say); `+=` on an attribute or element also has a read arrow from
 the old value. A read of one element, entry or row (`xs[1]`, `d["a"]`,
-`k.n`) has a grey read arrow from it to its value; a class called by its
-name reads its row `K`, as a function does.
+`k.n`) has a grey read arrow from it to the expression, in the step before
+its value is put in (P90: an arrow announces what the next step does, as a
+variable's row does for its name); a class called by its name reads its
+row `K`, as a function does.
 
 **Methods stepped through (P88).** With the option, a call written in the
 code of a method of the program's class (`k.add(3)`, `self.hilf(x)`,

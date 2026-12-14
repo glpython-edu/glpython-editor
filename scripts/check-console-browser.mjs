@@ -3316,6 +3316,8 @@ try {
       }),
       nextText: [...canvas.querySelectorAll('.visual-next-step')].map((element) => element.innerText).join(''),
       lookups: root.querySelectorAll('.visualizer-connectors:not(.visualizer-object-arrows):not(.visualizer-object-arrows--frame):not(.visualizer-write-arrows) > path').length,
+      // P90: the grey arrows between the code and the rows, without a value's flight.
+      connectors: root.querySelectorAll('.visualizer-connectors:not(.visualizer-object-arrows):not(.visualizer-object-arrows--frame):not(.visualizer-write-arrows) > path:not(.visual-flight-arrow)').length,
       canvasText: canvas.innerText + '\n' + (root.querySelector('.visualizer-globals')?.innerText ?? ''),
       written: [...canvas.querySelectorAll('.visualizer-object-written')].map((element) => element.closest('.visualizer-object').dataset.objectKey),
       writeSource: [...canvas.querySelectorAll('.visual-write-source')].map((element) => element.innerText).join(''),
@@ -3724,9 +3726,10 @@ try {
         assert.ok(states.some((state) => state.canvasText.includes('k1 = (●: K)')), `${view}: notation: k1 = (●: K) (${states.map((state) => state.canvasText.split('\n').find((line) => line.startsWith('k1 = ')))})`)
         assert.ok(states.some((state) => state.canvasText.includes('leute = [k1, (●: K)]') || state.canvasText.includes('leute = [k1, (K)]')), `${view}: notation: K(7) in the list`)
         assert.ok(states.every((state) => !/b = (?!leute\[0\])/.test(state.canvasText)), `${view}: notation: b = leute[0] as written`)
-        const read = states.find((state) => state.canvasText.includes('print(7)'))
+        // (P90: the read arrow the step before the value is in the line.)
+        const read = states.findIndex((state) => state.canvasText.includes('print(7)'))
         // (A tree draws the line as its nodes.)
-        assert.ok(view === 'Baum' ? states.filter((state) => state.readArrows === 1).length === 1 : read && read.readArrows === 1, `${view}: notation: leute[1].wert in one step, read from its row (${states.map((state) => state.readArrows)})`)
+        assert.ok(view === 'Baum' ? states.filter((state) => state.readArrows === 1).length === 1 : read > 0 && states[read - 1].readArrows === 1 && states[read - 1].nextText === 'leute[1].wert' && states[read].readArrows === 0, `${view}: notation: leute[1].wert in one step, read from its row (${states.map((state) => state.readArrows)})`)
         // 2. Shadowing with +=: as written, a read and a write arrow.
         await showProgram(page, frame, p88Programs.shadowPlus)
         states = await objectSteps(frame)
@@ -3912,6 +3915,60 @@ try {
     }
     await page.close()
   }
+  // P90: a read arrow announces the read: in the last step before its value
+  // is in the line, to the expression the next step replaces.
+  const p90Checks = async (label, views) => {
+    const page = await openEmbed({}, '?features=visualize,tree&cap=900')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const frame = page.frameLocator('#embed')
+    try {
+      await showProgram(page, frame, p88Programs.variable)
+      for (const view of views) {
+        await showView(frame, view)
+        const tree = view === 'Baum' || view === 'Kasten mit Bäumen'
+        await setObjects(frame, true)
+        // The arrow's step: before the value, at the expression it replaces;
+        // gone in the next.
+        const announced = (states, expression, value, what) => {
+          const at = states.map((state, index) => state.readArrows > 0 ? index : -1).filter((index) => index >= 0)
+          assert.equal(at.length, 1, `${view}: ${what}: one step with the read arrow (${states.map((state) => state.readArrows)})`)
+          const [index] = at
+          if (!tree) assert.equal(states[index].nextText, expression, `${view}: ${what}: the arrow's step marks ${expression}`)
+          assert.ok(!states[index].canvasText.includes(value) && states[index + 1].canvasText.includes(value), `${view}: ${what}: the value in the line the step after (${states[index].canvasText} / ${states[index + 1].canvasText})`)
+        }
+        // 1. The instructor's case.
+        await showProgram(page, frame, 'xs = [4, 5]\nprint(xs[0])\n')
+        announced(await objectSteps(frame), 'xs[0]', tree ? 'print\n4\n' : 'print(4)', 'xs[0]')
+        // 2. An entry and an attribute after an element.
+        await showProgram(page, frame, 'd = {"a": 1}\nprint(d["a"])\n')
+        announced(await objectSteps(frame), 'd["a"]', tree ? 'print\n1\n' : 'print(1)', 'd["a"]')
+        await showProgram(page, frame, p88Programs.notation)
+        announced(await objectSteps(frame), 'leute[1].wert', tree ? 'print\n7\n' : 'print(7)', 'leute[1].wert')
+        // 3. +=: the read with the write, the step before the change.
+        await showProgram(page, frame, p88Programs.shadowPlus)
+        const states = await objectSteps(frame)
+        const both = states.findIndex((state) => state.writeArrows === 1 && state.readArrows === 1)
+        assert.ok(both >= 0 && states.every((state, index) => index === both || state.readArrows === 0), `${view}: +=: read and write arrow in one step`)
+        assert.ok(states[both + 1].texts.includes('zaehler: 1') && !states[both].texts.includes('zaehler: 1'), `${view}: +=: k1 gets zaehler: 1 the step after`)
+        // 4. The row x, with the option on and off: while x + 1 is shown.
+        for (const on of [true, false]) {
+          await setObjects(frame, on)
+          await showProgram(page, frame, 'x = 5\nprint(x + 1)\n')
+          const rows = await objectSteps(frame)
+          // (The step before x = 5 has the assignment's arrow to the row.)
+          const read = rows.findIndex((state) => state.nextText === 'x')
+          assert.ok(read > 0 && rows[read].connectors === 1 && rows.slice(read + 1).every((state) => state.connectors === 0) && (tree || (rows[read].canvasText.includes('print(x + 1)') && rows[read + 1].canvasText.includes('print(5 + 1)'))), `${view}, option ${on ? 'on' : 'off'}: x: the row's arrow while x + 1 is shown, none the step after (${JSON.stringify(rows.map((state) => [state.connectors, state.nextText]))})`)
+        }
+      }
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+    await page.close()
+  }
+  await testCase('p90-read-arrows', () => p90Checks('objects with arrows: read arrows announce the read (P90), «Kasten» and «Ersetzung»', ['Kasten', 'Ersetzung']))
+  await testCase('p90-read-arrows-trees', () => p90Checks('objects with arrows: read arrows announce the read (P90), with trees', ['Baum', 'Kasten mit Bäumen']))
   await testCase('p89-code-arrows', () => p89Checks('objects with arrows: no arrow from the code where a binder points (P89), «Kasten» and «Ersetzung»', ['Kasten', 'Ersetzung']))
   await testCase('p89-code-arrows-trees', () => p89Checks('objects with arrows: no arrow from the code where a binder points (P89), with trees', ['Baum', 'Kasten mit Bäumen']))
   await testCase('p88-methods', () => p88MethodChecks('objects with arrows: stepping into methods (P88), «Kasten» and «Ersetzung»', ['Kasten', 'Ersetzung']))
