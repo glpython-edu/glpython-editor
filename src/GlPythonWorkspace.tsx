@@ -976,9 +976,23 @@ function FrameObjectArrows({ frameRef }: { frameRef: { current: HTMLDivElement |
 // The module's frame and, right of it, the objects (P83).
 // The element as state: the arrows' effect runs before a parent's ref is
 // set, and a step image's copy (P68) isn't drawn again to catch up.
-function WithObjects({ frame, column, write, reads }: { frame: ReactNode; column: ReactNode; write?: WriteSource; reads?: StepReads }) {
+function WithObjects({ frame, column, write, reads, binders }: { frame: ReactNode; column: ReactNode; write?: WriteSource; reads?: StepReads; binders?: Binders }) {
   const [layout, setLayout] = useState<HTMLDivElement | null>(null)
-  return <div className="visualizer-with-objects" ref={setLayout}>{frame}{column}<ObjectArrows layout={layout} write={write} reads={reads} /></div>
+  return <div className="visualizer-with-objects" ref={setLayout}>{frame}{column}<ObjectArrows layout={layout} write={write} reads={reads} binders={binders} /></div>
+}
+
+// P89: names point to objects, the code only marks them. A "●" in the code
+// (a line, a tree, a box's header) has its arrow only while no binder in
+// the stack points to its object: the module's variables (`globals`, from
+// the step's data, so a step image without the footer follows the same
+// rule), the rows of the call boxes drawn in the layout (read there; a
+// one-step call's box lies outside it) and, through a «Zelle», the cell's
+// value (`cells`: a cell's key to the objects its value marks).
+type Binders = { globals: string[]; cells: Record<string, string[]> }
+function objectKeysOf(text: string | null | undefined): string[] {
+  if (!text) return []
+  if (isObjectKey(text)) return [text]
+  return text.includes('\x00') ? text.split('\x00').filter((part, index) => index % 2 === 1 && isObjectKey(part)) : []
 }
 
 // A change in place (P87): the objects the step changed and where in its
@@ -1020,7 +1034,7 @@ function objectPartAnchor(layout: HTMLElement, key: string, part: string | undef
   return { x: at.left, y: place.top + after.offsetHeight, from: 'left' }
 }
 
-function ObjectArrows({ layout, write, reads }: { layout: HTMLDivElement | null; write?: WriteSource; reads?: StepReads }) {
+function ObjectArrows({ layout, write, reads, binders }: { layout: HTMLDivElement | null; write?: WriteSource; reads?: StepReads; binders?: Binders }) {
   const markerId = `glp-object-arrowhead-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`
   const writeMarkerId = `${markerId}-write`
   const [paths, setPaths] = useState<string[]>([])
@@ -1038,10 +1052,16 @@ function ObjectArrows({ layout, write, reads }: { layout: HTMLDivElement | null;
     let frames = 0
     const measure = () => {
       const next: string[] = []
+      const bound = new Set(binders?.globals ?? [])
+      for (const row of layout.querySelectorAll<HTMLElement>('.frame-vars [data-object-ref]')) bound.add(row.dataset.objectRef ?? '')
+      for (const key of [...bound]) for (const inner of binders?.cells[key] ?? []) bound.add(inner)
       for (const source of layout.querySelectorAll<HTMLElement>('[data-object-ref]')) {
         if (!objectArrowSource(source)) continue
+        if (binders && !source.closest('.visualizer-objects, .frame-vars') && bound.has(source.dataset.objectRef ?? '')) continue
         const target = layout.querySelector<HTMLElement>(`.visualizer-object[data-object-key="${CSS.escape(source.dataset.objectRef ?? '')}"]`)
         if (!target) continue
+        // Where it starts and its object, as data on the path (for the checks).
+        const tag = `${source.closest('.visualizer-objects') ? 'object' : source.closest('.frame-vars') ? 'row' : 'code'} ${source.dataset.objectRef ?? ''}|`
         const from = canvasOffset(source, layout)
         const to = canvasOffset(target, layout)
         const x1 = from.left + source.offsetWidth
@@ -1051,7 +1071,7 @@ function ObjectArrows({ layout, write, reads }: { layout: HTMLDivElement | null;
           // From an object to another: round the column's right side.
           const x2 = to.left + target.offsetWidth
           const out = Math.max(x2, x1) + Math.max(24, Math.min(60, Math.abs(y2 - y1) * 0.3))
-          next.push(`M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${out.toFixed(1)} ${y1.toFixed(1)}, ${out.toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`)
+          next.push(tag + `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${out.toFixed(1)} ${y1.toFixed(1)}, ${out.toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`)
         } else if (!source.closest('.frame-vars')) {
           // From a value in the code (P86): straight out of its "●",
           // upwards to an object higher up, downwards to one lower down,
@@ -1070,18 +1090,18 @@ function ObjectArrows({ layout, write, reads }: { layout: HTMLDivElement | null;
           if ((y2 - yA) * sign > 16) {
             const dx = Math.max(Math.min((x2 - cx) * 0.5, 80), 12)
             const c1 = yA + (y2 - yA) * 0.6
-            next.push(`M ${cx.toFixed(1)} ${y0.toFixed(1)} L ${cx.toFixed(1)} ${yA.toFixed(1)} C ${cx.toFixed(1)} ${c1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`)
+            next.push(tag + `M ${cx.toFixed(1)} ${y0.toFixed(1)} L ${cx.toFixed(1)} ${yA.toFixed(1)} C ${cx.toFixed(1)} ${c1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`)
           } else {
             const frameEl = layout.firstElementChild instanceof HTMLElement ? layout.firstElementChild : null
             const frameRight = frameEl ? canvasOffset(frameEl, layout).left + frameEl.offsetWidth : cx
             const xR = Math.max(cx + 12, Math.min(frameRight + 4, x2 - 12))
             const k = Math.max(Math.min((x2 - xR) * 0.5, 30), 4)
-            next.push(`M ${cx.toFixed(1)} ${y0.toFixed(1)} Q ${cx.toFixed(1)} ${yA.toFixed(1)} ${(cx + 6).toFixed(1)} ${yA.toFixed(1)} L ${xR.toFixed(1)} ${yA.toFixed(1)} C ${(xR + k).toFixed(1)} ${yA.toFixed(1)}, ${(x2 - k).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`)
+            next.push(tag + `M ${cx.toFixed(1)} ${y0.toFixed(1)} Q ${cx.toFixed(1)} ${yA.toFixed(1)} ${(cx + 6).toFixed(1)} ${yA.toFixed(1)} L ${xR.toFixed(1)} ${yA.toFixed(1)} C ${(xR + k).toFixed(1)} ${yA.toFixed(1)}, ${(x2 - k).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`)
           }
         } else {
           const x2 = to.left
           const dx = Math.max(Math.abs(x2 - x1) * 0.5, 40)
-          next.push(`M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`)
+          next.push(tag + `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`)
         }
       }
       // The grey write arrows (P87), drawn the step before the change
@@ -1171,7 +1191,7 @@ function ObjectArrows({ layout, write, reads }: { layout: HTMLDivElement | null;
     </svg>}
     {paths.length > 0 && <svg className="visualizer-connectors visualizer-object-arrows" aria-hidden="true" opacity={0.55}>
       <defs><marker id={markerId} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill={color || undefined} stroke="none" /></marker></defs>
-      {paths.map((d, index) => <path key={index} d={d} markerEnd={`url(#${markerId})`} fill="none" stroke={color || undefined} strokeWidth={1.5} />)}
+      {paths.map((tagged, index) => { const [tag, d] = tagged.split('|'); const [from, key] = tag.split(' '); return <path key={index} d={d} data-from={from} data-key={key} markerEnd={`url(#${markerId})`} fill="none" stroke={color || undefined} strokeWidth={1.5} /> })}
     </svg>}
   </>)
 }
@@ -3383,7 +3403,8 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
     const upto = view.currentStep?.step ?? -1
     const objects = objectsUpTo(globalsTrace, upto)
     const previous = view.previousStepNumber === null ? null : new Map(objectsUpTo(globalsTrace, view.previousStepNumber))
-    return <ShownObjectsContext.Provider value={new Set(objects.map(([key]) => key))}><WithObjects write={!unmarked && view.nextStep?.writes?.length && view.nextStep.writeNodeId !== undefined ? { keys: view.nextStep.writes, treeKey: `${view.nextStep.frameId}:${view.nextStep.writeNodeId}`, parts: view.nextStep.writeParts, reads: view.nextStep.writeReads } : undefined} reads={view.currentStep?.reads?.length ? { reads: view.currentStep.reads, frameId: view.currentStep.frameId, nodeId: view.currentStep.nodeId } : undefined} frame={frame} column={objects.length > 0 ? <ObjectsColumn objects={objects} previous={previous} step={upto} writes={view.currentStep?.writes} valueKindLabels={valueKindLabels} t={t} /> : null} /></ShownObjectsContext.Provider>
+    const binders: Binders = { globals: Object.values(buildLocalsUpTo(globalsTrace, upto, 0)).flatMap(objectKeysOf), cells: Object.fromEntries(objects.filter(([, object]) => object.kind === 'cell').map(([key, object]) => [key, object.items.flatMap(([, text]) => objectKeysOf(text))])) }
+    return <ShownObjectsContext.Provider value={new Set(objects.map(([key]) => key))}><WithObjects binders={binders} write={!unmarked && view.nextStep?.writes?.length && view.nextStep.writeNodeId !== undefined ? { keys: view.nextStep.writes, treeKey: `${view.nextStep.frameId}:${view.nextStep.writeNodeId}`, parts: view.nextStep.writeParts, reads: view.nextStep.writeReads } : undefined} reads={view.currentStep?.reads?.length ? { reads: view.currentStep.reads, frameId: view.currentStep.frameId, nodeId: view.currentStep.nodeId } : undefined} frame={frame} column={objects.length > 0 ? <ObjectsColumn objects={objects} previous={previous} step={upto} writes={view.currentStep?.writes} valueKindLabels={valueKindLabels} t={t} /> : null} /></ShownObjectsContext.Provider>
   }
   // What a call evaluated in one step did inside (P76): the boxes of its
   // calls at the moment of the error, one inside the other, as «Kasten»

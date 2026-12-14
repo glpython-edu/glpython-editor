@@ -3293,13 +3293,17 @@ try {
       objects: [...canvas.querySelectorAll('.visualizer-object')].map((object) => ({ key: object.dataset.objectKey, label: object.querySelector('.visualizer-object-label').innerText.trim(), values: [...object.querySelectorAll('.visualizer-object-value')].map(valueOf) })),
       rows: Object.fromEntries([...root.querySelectorAll('.visualizer-globals-list .locals-row[data-name], .visualizer-view > .visualizer-canvas .frame-vars .locals-row[data-name]')].map((row) => [`${row.closest('.visualizer-globals') ? 'g' : row.closest('[data-frame-id]').dataset.frameId}:${row.dataset.name}`, valueOf(row.querySelector('.locals-value'))])),
       arrows: root.querySelectorAll('.visualizer-object-arrows > path, .visualizer-object-arrows--frame > path').length,
+      // P89: the objects the arrows from the code and from the boxes' rows go to.
+      codeArrows: [...root.querySelectorAll('.visualizer-object-arrows > path[data-from="code"]')].map((path) => path.dataset.key),
+      rowArrows: [...root.querySelectorAll('.visualizer-object-arrows > path[data-from="row"]')].map((path) => path.dataset.key),
       code: [...canvas.querySelectorAll('.visual-object-ref')].filter((ref) => !ref.closest('.frame-vars, .visualizer-objects')).length,
       codeKeys: [...canvas.querySelectorAll('.visual-object-ref')].filter((ref) => !ref.closest('.frame-vars, .visualizer-objects')).map((ref) => ref.dataset.objectRef),
       marks: canvas.innerText.split('●').length - 1,
       rowTexts: Object.fromEntries([...root.querySelectorAll('.visualizer-globals-list .locals-row[data-name]')].map((row) => [row.dataset.name, row.querySelector('.locals-value').innerText.trim()])),
-      header: [...canvas.querySelectorAll('.visual-param-annotation [data-object-ref]')].map((ref) => ref.dataset.objectRef),
+      // (Not a closing box's ghost.)
+      header: [...canvas.querySelectorAll('.visual-param-annotation [data-object-ref]')].filter((ref) => !ref.closest('.visualizer-closing-boxes')).map((ref) => ref.dataset.objectRef),
       texts: [...canvas.querySelectorAll('.visualizer-object')].map((object) => object.querySelector('.visualizer-object-sequence, .visualizer-object-rows')?.innerText.replace(/\s+/g, ' ').trim() ?? ''),
-      colors: [...new Set([...root.querySelectorAll('.visualizer-object-arrows > path, .visualizer-object-arrows--frame > path, .visualizer-object-arrows marker path, .visual-object-ref')].map((element) => { const style = getComputedStyle(element); return element.matches('.visual-object-ref') ? `dot ${style.color} ${style.opacity}` : element.closest('marker') ? `head ${style.fill}` : `arrow ${style.stroke} ${getComputedStyle(element.closest('svg')).opacity}` }))].sort(),
+      colors: [...new Set([...root.querySelectorAll('.visualizer-object-arrows > path, .visualizer-object-arrows--frame > path, .visualizer-object-arrows marker path, .visualizer-object-arrows--frame marker path, .visual-object-ref')].map((element) => { const style = getComputedStyle(element); return element.matches('.visual-object-ref') ? `dot ${style.color} ${style.opacity}` : element.closest('marker') ? `head ${style.fill}` : `arrow ${style.stroke} ${getComputedStyle(element.closest('svg')).opacity}` }))].sort(),
       writeArrows: root.querySelectorAll('.visualizer-write-arrows > path[data-arrow="write"]').length,
       readArrows: root.querySelectorAll('.visualizer-write-arrows > path[data-arrow="read"]').length,
       // P88: where each of those arrows ends: the part of an object
@@ -3805,6 +3809,111 @@ try {
     }
     await page.close()
   }
+  // P89: names point to objects, the code only marks them. A "●" in the
+  // code has its arrow only while no binder in the stack (the footer, the
+  // running calls' rows; through a «Zelle» its value) points to its object.
+  const p89Bound = (state) => {
+    const keys = new Set(Object.values(state.rows).filter((value) => /^object#\d+$/.test(value)))
+    for (const key of [...keys]) {
+      const object = state.objects.find((candidate) => candidate.key === key)
+      if (object && object.label === 'Zelle') for (const value of object.values) if (/^object#\d+$/.test(value)) keys.add(value)
+    }
+    return keys
+  }
+  const p89Checks = async (label, views) => {
+    const page = await openEmbed({}, '?features=visualize,tree&cap=900')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const frame = page.frameLocator('#embed')
+    try {
+      await showProgram(page, frame, p88Programs.variable)
+      await setObjects(frame, true)
+      const programs = {
+        konto: objectPrograms.konto,
+        counter: 'def make_counter():\n    n = 0\n    def inc():\n        nonlocal n\n        n += 1\n        return n\n    return inc\n\na = make_counter()\n',
+        append: 'a = [1, 2]\na.append(3)\n',
+        sammler: 'def make_sammler():\n    items = []\n    def add(x):\n        items.append(x)\n        return items\n    return add\n\ns = make_sammler()\ns(1)\n',
+        // (P88 keeps the target gitter[0][0] as written: the inner list is
+        // replaced in a read.)
+        grid: 'gitter = [[0] * 3] * 3\ngitter[0][0] = 1\nprint(gitter[0][1])\n',
+        defaults: objectPrograms.defaults,
+        notation: p88Programs.notation,
+        // (It prints: a one-step call has its box only where it printed or failed, P76.)
+        oneStep: '# Visualizer: in einem Schritt\ndef neue_liste(n):\n    xs = [0] * n\n    print(xs)\n    return xs\n\na = neue_liste(3)\n',
+      }
+      const seen = {}
+      for (const view of views) {
+        await showView(frame, view)
+        const tree = view === 'Baum' || view === 'Kasten mit Bäumen'
+        const all = {}
+        for (const [name, source] of Object.entries(programs)) {
+          await showProgram(page, frame, source)
+          const states = await objectSteps(frame)
+          all[name] = states
+          // The rule, in every step.
+          states.forEach((state, index) => {
+            const bound = p89Bound(state)
+            const wrong = state.codeArrows.filter((key) => bound.has(key))
+            assert.deepEqual(wrong, [], `${view}: ${name}, state ${index}: no arrow from the code to an object a binder points to`)
+          })
+          seen[`${view}:${name}`] = states.some((state) => state.codeArrows.length > 0)
+        }
+        const bound = (state, row) => state.rows[row]?.startsWith('object#') ?? false
+        // 1. __init__ and einzahlen: the header's self=● without an arrow,
+        // the row self with one.
+        // (A box's rows are there a step early, "…" until the call binds them.)
+        const boxed = all.konto.filter((state) => state.header.length > 0 && Object.entries(state.rows).some(([row, value]) => row.endsWith(':self') && value.startsWith('object#')))
+        assert.ok(all.konto.every((state) => state.header.every((key) => !state.codeArrows.includes(key))), `${view}: konto: no arrow from a header's self=●`)
+        assert.ok(boxed.length > 0 && boxed.every((state) => state.header.every((key) => !state.codeArrows.includes(key) && state.rowArrows.includes(key))), `${view}: konto: self=● in the header without an arrow, the row self with one`)
+        // 2. a = make_counter(): an arrow until the row a appears.
+        const counter = all.counter
+        assert.ok(counter.some((state) => !bound(state, 'g:a') && state.codeArrows.length === 1), `${view}: counter: the result's arrow before the row a`)
+        assert.ok(counter.every((state) => !bound(state, 'g:a') || state.codeArrows.length === 0), `${view}: counter: none from the code once the row a is there`)
+        // 3. a.append(3): no violet arrow from the code, the row a's arrow
+        // and the write arrow kept. (The name a in a.append gets no step of
+        // its own since P88: the line stays as written.)
+        assert.ok(all.append.every((state) => state.codeArrows.length === 0), `${view}: append: no arrow from the code`)
+        assert.ok(all.append.some((state) => state.writeArrows === 1 && bound(state, 'g:a') && state.arrows === 1), `${view}: append: the row a's arrow and the write arrow`)
+        // 4. Through a cell: none inside add's box; at the module after
+        // s(1), the list's arrow.
+        const list = (state) => state.objects.find((object) => object.label === 'Liste')?.key
+        const inside = all.sammler.filter((state) => Object.keys(state.rows).some((row) => row.endsWith(':items')) && state.canvasText.includes('.append('))
+        assert.ok(inside.length > 0 && inside.every((state) => !state.codeArrows.includes(list(state))), `${view}: sammler: no arrow from the code to items' list inside add`)
+        const after = all.sammler.filter((state) => !Object.keys(state.rows).some((row) => !row.startsWith('g:')) && state.codeArrows.includes(list(state)) && state.canvasText.includes('●[1]'))
+        assert.ok(after.length > 0, `${view}: sammler: ●[1] keeps its arrow at the module`)
+        // 5. The inner list replaced in a read keeps its arrow.
+        assert.ok(all.grid.some((state) => state.codeArrows.length > 0 && state.codeArrows.every((key) => key !== state.rows['g:gitter'])), `${view}: grid: the inner list's arrow`)
+        // 6. f(2)'s header acc=●[1] without an arrow, the row acc with one.
+        const f2 = all.defaults.filter((state) => state.canvasText.includes('acc=●[1]') && state.header.length > 0 && Object.entries(state.rows).some(([row, value]) => row.endsWith(':acc') && value.startsWith('object#')))
+        assert.ok(f2.length > 0 && f2.every((state) => state.header.every((key) => !state.codeArrows.includes(key) && state.rowArrows.includes(key))), `${view}: defaults: acc=●[1] without an arrow, the row acc with one`)
+        // 7. k1 = (●: K): its arrow until the row k1 appears.
+        assert.ok(all.notation.some((state) => !bound(state, 'g:k1') && state.codeArrows.length > 0 && state.canvasText.includes(tree ? '(●: K)' : 'k1 = (●: K)')), `${view}: notation: k1 = (●: K) with its arrow before the row k1`)
+        // 8. A one-step call's result: the arrows the same, its box open or
+        // not. (Its list is reached by no binder before a is bound, so P86
+        // doesn't show it in the step after the call: [0, 0, 0] without ●.)
+        const index = all.oneStep.findIndex((state) => state.rows['g:a'] === '…')
+        assert.ok(index > 0 && all.oneStep[index].objects.length === 0, `${view}: one step: the step after the call, the list not shown yet`)
+        const arrowsOf = (state) => JSON.stringify([state.codeArrows, state.rowArrows, state.arrows])
+        const closed = arrowsOf(all.oneStep[index])
+        await frame.getByRole('button', { name: 'Erster Schritt' }).click()
+        for (let step = 0; step < index; step += 1) await frame.getByRole('button', { name: 'Nächster Schritt' }).click()
+        await trigger(frame).first().hover()
+        await frame.locator('#glp-one-step-peek').waitFor({ timeout: 5000 })
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        assert.equal(arrowsOf(JSON.parse(await objectState(frame))), closed, `${view}: one step: the same arrows with the box open`)
+        assert.ok(all.oneStep.some((state) => bound(state, 'g:a') && state.codeArrows.length === 0 && state.arrows > 0), `${view}: one step: once a is bound, the arrow from its row only`)
+        await page.mouse.move(0, 0)
+      }
+      // 9. The same objects reached from the code in every view.
+      for (const name of Object.keys(programs)) assert.equal(new Set(views.map((view) => seen[`${view}:${name}`])).size, 1, `${name}: the same in every view`)
+      console.log(`${label}: ok`)
+    } catch (error) {
+      failed += 1
+      console.error(`${label}: ${error.message}`)
+    }
+    await page.close()
+  }
+  await testCase('p89-code-arrows', () => p89Checks('objects with arrows: no arrow from the code where a binder points (P89), «Kasten» and «Ersetzung»', ['Kasten', 'Ersetzung']))
+  await testCase('p89-code-arrows-trees', () => p89Checks('objects with arrows: no arrow from the code where a binder points (P89), with trees', ['Baum', 'Kasten mit Bäumen']))
   await testCase('p88-methods', () => p88MethodChecks('objects with arrows: stepping into methods (P88), «Kasten» and «Ersetzung»', ['Kasten', 'Ersetzung']))
   await testCase('p88-methods-trees', () => p88MethodChecks('objects with arrows: stepping into methods (P88), with trees', ['Baum']))
   await testCase('p88-objects', () => p88Checks('objects with arrows: instances, reads and writes at the element (P88), «Kasten» and «Ersetzung»', ['Kasten', 'Ersetzung']))

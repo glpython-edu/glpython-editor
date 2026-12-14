@@ -412,6 +412,15 @@ methods need name mangling (`self.__x`) and one with a `__new__` or
 metaclass of its own. The class body still runs in real Python. A method
 chosen in «Schritt für Schritt» (`K.add`) runs in one step.
 
+**Names point, the code marks (P89).** With the option, a `●` in the code
+(a line, a tree, a call box's header such as `self=●` or `acc=●[1]`) has
+its arrow only while no variable on screen points to its object: the
+module's variables in the footer, the rows of the running calls' boxes
+and, through a «Zelle», the cell's value. Otherwise the `●` stays, without
+an arrow. A one-step call's box, the cells, «Merkt sich», «Standardwert»,
+class attributes and objects inside objects don't count: an object reached
+only through them keeps its arrow from the code.
+
 A list, dict, set or instance changed in place (`b.append(3)`, `xs[0] = 1`,
 in a call too) shows its new content in every row that shows it, in the
 step it changes (footer, call boxes, a one-step call's frames), marked as a
