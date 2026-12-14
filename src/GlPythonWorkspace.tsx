@@ -999,8 +999,9 @@ function objectKeysOf(text: string | null | undefined): string[] {
 // statement (a tree's node "frame id:node id", else the code marked
 // `visual-write-source`).
 type WriteSource = { keys: string[]; treeKey: string; parts?: Record<string, string>; reads?: Array<[string, string]> }
-// P88: the reads of one element, entry or row in the step, to the value
-// they gave (a tree's node "frame id:node id", else the substituted value).
+// P88: the reads of one element, entry or row in the next step (P90), to
+// the expression it replaces (a tree's node "frame id:node id", else the
+// code marked as the next step).
 type StepReads = { reads: Array<[string, string]>; frameId: number; nodeId: number }
 
 // P88: where an arrow meets a part of an object ("index:<i>", "key:<text>",
@@ -1136,15 +1137,15 @@ function ObjectArrows({ layout, write, reads, binders }: { layout: HTMLDivElemen
           writes.push('read:' + curve(anchor.x, anchor.y, anchor.from === 'above' ? 'up' : 'left', right + 2, y1, 'right'))
         }
       }
-      // The reads of one element, entry or row in this step (P88): from it
-      // to the value it gave.
+      // The reads of one element, entry or row (P88), announced the step
+      // before (P90): from it to the expression the next step replaces by
+      // its value (its tree node, else the code marked as the next step).
       if (reads) {
-        const own = (element: Element) => Number(element.closest('[data-frame-id]')?.getAttribute('data-frame-id') ?? 0) === reads.frameId
         const inTree = [...layout.querySelectorAll<HTMLElement>(`[data-tree-key="${CSS.escape(`${reads.frameId}:${reads.nodeId}`)}"]`)]
-        const values = [...layout.querySelectorAll<HTMLElement>(`.visual-substituted-value[data-annotation-node-id="${reads.nodeId}"]`)]
-        const target = inTree[0] ?? values.find(own) ?? values[0]
-        if (target) {
-          const at = rectOf([target])
+        const marked = [...layout.querySelectorAll<HTMLElement>('.visual-next-step')]
+        const targets = inTree.length > 0 ? [inTree[0]] : marked
+        if (targets.length > 0) {
+          const at = rectOf(targets)
           for (const [key, part] of reads.reads) {
             const anchor = objectPartAnchor(layout, key, part)
             if (!anchor || anchor.x < at.right) continue
@@ -3404,7 +3405,7 @@ function GlPythonWorkspace(props: GlPythonWorkspaceProps) {
     const objects = objectsUpTo(globalsTrace, upto)
     const previous = view.previousStepNumber === null ? null : new Map(objectsUpTo(globalsTrace, view.previousStepNumber))
     const binders: Binders = { globals: Object.values(buildLocalsUpTo(globalsTrace, upto, 0)).flatMap(objectKeysOf), cells: Object.fromEntries(objects.filter(([, object]) => object.kind === 'cell').map(([key, object]) => [key, object.items.flatMap(([, text]) => objectKeysOf(text))])) }
-    return <ShownObjectsContext.Provider value={new Set(objects.map(([key]) => key))}><WithObjects binders={binders} write={!unmarked && view.nextStep?.writes?.length && view.nextStep.writeNodeId !== undefined ? { keys: view.nextStep.writes, treeKey: `${view.nextStep.frameId}:${view.nextStep.writeNodeId}`, parts: view.nextStep.writeParts, reads: view.nextStep.writeReads } : undefined} reads={view.currentStep?.reads?.length ? { reads: view.currentStep.reads, frameId: view.currentStep.frameId, nodeId: view.currentStep.nodeId } : undefined} frame={frame} column={objects.length > 0 ? <ObjectsColumn objects={objects} previous={previous} step={upto} writes={view.currentStep?.writes} valueKindLabels={valueKindLabels} t={t} /> : null} /></ShownObjectsContext.Provider>
+    return <ShownObjectsContext.Provider value={new Set(objects.map(([key]) => key))}><WithObjects binders={binders} write={!unmarked && view.nextStep?.writes?.length && view.nextStep.writeNodeId !== undefined ? { keys: view.nextStep.writes, treeKey: `${view.nextStep.frameId}:${view.nextStep.writeNodeId}`, parts: view.nextStep.writeParts, reads: view.nextStep.writeReads } : undefined} reads={!unmarked && view.nextStep?.reads?.length ? { reads: view.nextStep.reads, frameId: view.nextStep.frameId, nodeId: view.nextStep.nodeId } : undefined} frame={frame} column={objects.length > 0 ? <ObjectsColumn objects={objects} previous={previous} step={upto} writes={view.currentStep?.writes} valueKindLabels={valueKindLabels} t={t} /> : null} /></ShownObjectsContext.Provider>
   }
   // What a call evaluated in one step did inside (P76): the boxes of its
   // calls at the moment of the error, one inside the other, as «Kasten»
