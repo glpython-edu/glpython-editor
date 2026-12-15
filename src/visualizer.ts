@@ -30,6 +30,8 @@ export type OneStepFrame = {
   // text], and its loop variables' annotations.
   substitutions?: Array<[number, string]>
   annotations?: Array<[number, string]>
+  // Its enclosing variables (P80), as the call-enter step's.
+  enclosing?: Record<string, string>
   path: string
   nodeId: number
   line: number
@@ -39,7 +41,9 @@ export type OneStepFrame = {
 }
 export type OneStepInside = { frames?: OneStepFrame[]; output?: [number, number] }
 
-export type ParamAnnotation = [number, string, string, [number, number, number, number]?]
+// With objects shown (P83), a fifth entry says which object the value is
+// (the fourth is then null if the parameter has no default).
+export type ParamAnnotation = [number, string, string, ([number, number, number, number] | null)?, string?]
 
 export type TraceStep = {
   step: number
@@ -57,6 +61,42 @@ export type TraceStep = {
   // e.g. a bare `pass` or an assignment target already covered by locals).
   valueText: string | null
   locals: Record<string, string>
+  // Only on a call-enter step (P80): the enclosing functions' variables
+  // the called function uses, each with the function it belongs to. Their
+  // entries in `locals` follow the call's own.
+  enclosing?: Record<string, string>
+  // Other frames' variables this step changed (P80: a global assigned in a
+  // function, an enclosing call's variable in an inner function), by frame
+  // id (0 = the module).
+  frameLocals?: Record<string, Record<string, string>>
+  // A function's value (valueText is its name, P81): which function, by its
+  // key in TraceResult.functionValues or .functions.
+  valueFunction?: string
+  // The functions inside this step's list texts (P82): {shown text:
+  // [[start, end, function key], ...]}.
+  functionTexts?: Record<string, Array<[number, number, string]>>
+  // With objects shown (P83): which object the step's value is, and the
+  // loop variable's annotation; the objects the step shows that changed
+  // since the step before ({key: its description, null once gone}).
+  valueObject?: string
+  // P87: the objects this step changed in place (shown before and after),
+  // and the node of the step's statement the change is made at.
+  writes?: string[]
+  writeNodeId?: number
+  // P88: where in each object the change lands ("index:<i>", "key:<text>",
+  // "attr:<name>", "end"), and the element, entry or row an augmented
+  // assignment reads (drawn the step before, with the write arrows).
+  writeParts?: Record<string, string>
+  writeReads?: Array<[string, string]>
+  // P88: the element, entry or row this step reads ([object key, part]).
+  reads?: Array<[string, string]>
+  // P88: the objects written "(●: K)" inside the value's text, in order.
+  valueMarks?: string[]
+  annotateObject?: string
+  objects?: Record<string, ObjectDescription | null>
+  // The variables functions keep (their cells, P81) whose values this step
+  // changed, by cell key (FunctionValue.cells); null once unbound.
+  cells?: Record<string, string | null>
   // The abbreviated texts among this step's values ("[1, 2, 3, 4, 5, …, 100]"),
   // each with its full value's index in TraceResult.values.
   fullValues?: Record<string, number>
@@ -156,8 +196,9 @@ export type BoxReason = 'locals' | 'branches' | 'statements' | 'no-return' | 'ex
 // on the call's value (e.g. "1 * (3 * 2)").
 export type ShortForm = {
   returnNodeId: number
-  // [node id of a parameter name in the return expression, value text]
-  paramValues: Array<[number, string]>
+  // [node id of a parameter name in the return expression, value text,
+  // with objects shown the object it is (P83)]
+  paramValues: Array<[number, string, string?]>
   parens: boolean
 }
 
@@ -205,14 +246,22 @@ export type TraceResult = {
   // A traced REPL input: the session's globals before its first step (the
   // last Run's names and the earlier inputs'), with the full values and
   // trees behind their texts (P61). See withSessionGlobals.
-  globals?: { locals: Record<string, string>; fullValues?: Record<string, number>; trees?: Record<string, number> } | null
+  globals?: { locals: Record<string, string>; fullValues?: Record<string, number>; trees?: Record<string, number>; objects?: Record<string, ObjectDescription | null> } | null
   // The functions the traced file didn't define, by their panel text
   // ("function@parser.py#parse"): what they do, not how (P62).
   functions?: Record<string, ImportedFunction>
+  // The program's own functions the visualizer showed, by their panel text
+  // ("function#2", P81): name, the function they were defined in, and the
+  // variables they keep.
+  functionValues?: Record<string, FunctionValue>
   // The functions the traced program defines, in the order of their "def"s
   // (a nested one or a method named with what is around it, "Baum.tiefe"),
   // and whether the source marks it for one step (P75).
   stepFunctions?: StepFunction[]
+  // Traced with objects (P83); then `trace` has "●" in front of the values
+  // that are objects (withObjectMarks) and `chainTrace` the texts as traced.
+  pointers?: boolean
+  chainTrace?: TraceStep[]
 }
 
 export type StepFunction = { name: string; marked: boolean }
@@ -289,6 +338,130 @@ export function indexShowingStep(steps: TraceStep[], stepNumber: number): number
 // its signature (null if Python has none for it), its docstring without the
 // doctest examples, and where it comes from (a file or a module's name).
 export type ImportedFunction = { name: string; signature: string | null; doc: string | null; origin: string }
+export type FunctionValue = { name: string; definedIn: string | null; cells: Array<[string, string]> }
+
+// An object of the view with objects (P83): a list, dict, set, an instance
+// of the program's own class (label: the class), a cell or a function that
+// keeps cells (label: its name). `items` are [what names the item - the
+// index, the key, the attribute, the kept variable; null in a set or a
+// cell -, its value text]; a value
+// text is an object's key ("object#3"), a function's key, a text with the
+// objects in it marked ("(1, \x00object#3\x00)") or a plain text. `more`:
+// how many items aren't shown.
+// P86: a class with attributes that are objects (label: its name; `items`
+// those attributes), and a function's `defaults`: how many of its first
+// items are default values («Standardwert»), before the cells it keeps.
+// P87: an instance's rows of class attributes have a third entry, the class
+// they come from; its `definition` is its class's.
+export type ObjectDescription = { kind: 'list' | 'dict' | 'set' | 'instance' | 'cell' | 'function' | 'class'; label?: string; items: Array<[string | null, string, string?]>; more?: number; definition?: [string, number]; defaults?: number }
+
+export function isObjectKey(text: string): boolean {
+  return /^object#\d+$/.test(text)
+}
+
+// The objects shown at `uptoStep`, in the order they came (P86: the runtime
+// sends one that comes only after those shown before it).
+export function objectsUpTo(trace: TraceStep[], uptoStep: number): Array<[string, ObjectDescription]> {
+  const objects = new Map<string, ObjectDescription>()
+  for (const step of trace) {
+    if (step.step > uptoStep) break
+    if (step.objects) for (const [key, description] of Object.entries(step.objects)) {
+      if (description === null) objects.delete(key)
+      else objects.set(key, description)
+    }
+  }
+  return [...objects]
+}
+
+// Which objects each substituted value and loop variable's annotation of a
+// frame show (P83), like buildFunctionValuesUpTo: {path: {node id: keys}},
+// the keys of its "●"s in order (P88: the value's own, then those written
+// "(●: K)" inside it).
+export function buildObjectValuesUpTo(trace: TraceStep[], uptoStep: number, frameId = 0): Map<string, Map<number, string[]>> {
+  const state = new Map<string, Map<number, string[]>>()
+  for (const step of trace) {
+    if (step.step > uptoStep) break
+    if (step.frameId !== frameId) continue
+    const byNode = state.get(step.path) ?? new Map<number, string[]>()
+    state.set(step.path, byNode)
+    if (step.kind === 'loop-iter' && step.resetNodeIds?.length) for (const id of step.resetNodeIds) byNode.delete(id)
+    if (step.kind === 'loop-iter' && step.annotateNodeId !== null) {
+      if (step.annotateObject) byNode.set(step.annotateNodeId, [step.annotateObject])
+      else byNode.delete(step.annotateNodeId)
+    }
+    if (step.valueText === null || step.kind !== 'eval') continue
+    const keys = [...(step.valueObject ? [step.valueObject] : []), ...(step.valueMarks ?? [])]
+    if (keys.length > 0) byNode.set(step.nodeId, keys)
+    else byNode.delete(step.nodeId)
+  }
+  return state
+}
+
+// The trace as the view with objects draws it (P83): "●" right before each
+// value that is an object, in the texts themselves, so the lines and the
+// trees make room for it.
+export const OBJECT_MARK = '\u25cf'
+// P88: a value that already reads "(●: K)" has its "●"; a function kept as
+// an object reads "(●: Funktion inc)" ("\x04" from the runtime, worded by
+// `functionLabel`, e.g. "Funktion {name}"); a parameter holding one reads
+// "p=●".
+const ALREADY_MARKED = /^\(\u25cf: /
+export function withObjectMarks(trace: TraceStep[], functionLabel = 'Function {name}'): TraceStep[] {
+  const word = (text: string) => text.includes('\x04') ? text.replace(new RegExp(`${String.fromCharCode(4)}([^)]*)`, 'g'), (_, name: string) => functionLabel.replace('{name}', name)) : text
+  const prefix = (text: string) => ALREADY_MARKED.test(text) ? text : OBJECT_MARK + text
+  return trace.map((step) => {
+    const marked: Partial<TraceStep> = {}
+    if (step.valueObject && step.valueText !== null) marked.valueText = prefix(word(step.valueText))
+    else if (step.valueText?.includes('\x04')) marked.valueText = word(step.valueText)
+    if (step.annotateObject && step.annotateText?.startsWith('=')) marked.annotateText = '=' + prefix(word(step.annotateText.slice(1)))
+    if (step.paramAnnotations?.some((annotation) => annotation[4])) {
+      marked.paramAnnotations = step.paramAnnotations.map((annotation) => annotation[4] ? [annotation[0], ALREADY_MARKED.test(annotation[1].slice(1)) ? '=' + OBJECT_MARK : '=' + OBJECT_MARK + annotation[1].slice(1), ...annotation.slice(2)] as ParamAnnotation : annotation)
+    }
+    if (step.shortForm?.paramValues.some((entry) => entry[2])) {
+      marked.shortForm = { ...step.shortForm, paramValues: step.shortForm.paramValues.map((entry) => entry[2] ? [entry[0], prefix(word(entry[1])), entry[2]] : entry) }
+    }
+    return Object.keys(marked).length > 0 ? { ...step, ...marked } : step
+  })
+}
+
+// The values of the variables functions keep, as of `uptoStep` (P81): {cell
+// key: value text, null while unbound}.
+export function cellValuesUpTo(trace: TraceStep[], uptoStep: number): Map<string, string | null> {
+  const values = new Map<string, string | null>()
+  for (const step of trace) {
+    if (step.step > uptoStep) break
+    if (step.cells) for (const [key, text] of Object.entries(step.cells)) values.set(key, text)
+  }
+  return values
+}
+
+// Where the functions are in the list texts shown as of `uptoStep` (P82),
+// like fullValuesUpTo: {text: [[start, end, function key], ...]}.
+export function functionTextsUpTo(trace: TraceStep[], uptoStep: number): Map<string, Array<[number, number, string]>> {
+  const texts = new Map<string, Array<[number, number, string]>>()
+  for (const step of trace) {
+    if (step.step > uptoStep) break
+    if (step.functionTexts) for (const [text, ranges] of Object.entries(step.functionTexts)) texts.set(text, ranges)
+  }
+  return texts
+}
+
+// Which function each substituted value of a frame is, where it is one
+// (P81), like buildSubstitutionsUpTo: {path: {node id: function key}}.
+export function buildFunctionValuesUpTo(trace: TraceStep[], uptoStep: number, frameId = 0): Map<string, Map<number, string>> {
+  const state = new Map<string, Map<number, string>>()
+  for (const step of trace) {
+    if (step.step > uptoStep) break
+    if (step.frameId !== frameId) continue
+    const byNode = state.get(step.path) ?? new Map<number, string>()
+    state.set(step.path, byNode)
+    if (step.kind === 'loop-iter' && step.resetNodeIds?.length) for (const id of step.resetNodeIds) byNode.delete(id)
+    if (step.valueText === null || step.kind !== 'eval') continue
+    if (step.valueFunction) byNode.set(step.nodeId, step.valueFunction)
+    else byNode.delete(step.nodeId)
+  }
+  return state
+}
 
 // The trace with the session's globals (TraceResult.globals) as a module
 // step before the first one, for what reads the module frame's variables:
@@ -297,7 +470,7 @@ export function withSessionGlobals(result: TraceResult | null): TraceStep[] {
   const trace = result?.trace ?? []
   const globals = result?.globals
   if (!globals || Object.keys(globals.locals).length === 0) return trace
-  const before = { step: -1, path: '', func: '<module>', line: 0, endLine: 0, col: 0, endCol: 0, kind: 'exec', label: '', nodeId: -1, value: null, frameId: 0, locals: globals.locals, fullValues: globals.fullValues, trees: globals.trees } as unknown as TraceStep
+  const before = { step: -1, path: '', func: '<module>', line: 0, endLine: 0, col: 0, endCol: 0, kind: 'exec', label: '', nodeId: -1, value: null, frameId: 0, locals: globals.locals, fullValues: globals.fullValues, trees: globals.trees, objects: globals.objects } as unknown as TraceStep
   return [before, ...trace]
 }
 
@@ -594,9 +767,15 @@ export function substitutionModeSteps(trace: TraceStep[]): TraceStep[] {
   const paramNodeIdsByFrame = new Map<number, Set<number>>()
   const pendingIndexByCall = new Map<string, number>()
   const hidden = new Set<number>()
+  // P88: an inline call whose expression had no step of its own (it ends in
+  // an instance: "k.nachfolger") keeps the step that replaces the call.
+  const returnNodeByFrame = new Map<number, number>()
+  const returnShown = new Set<number>()
   trace.forEach((step, index) => {
     if (step.kind === 'call-pending') pendingIndexByCall.set(`${step.frameId}:${step.nodeId}`, index)
+    if (step.kind === 'eval' && returnNodeByFrame.get(step.frameId) === step.nodeId) returnShown.add(step.frameId)
     if (step.kind === 'call-enter' && step.shortForm) {
+      returnNodeByFrame.set(step.frameId, step.shortForm.returnNodeId)
       paramNodeIdsByFrame.set(step.frameId, new Set(step.shortForm.paramValues.map(([nodeId]) => nodeId)))
       const pendingIndex = pendingIndexByCall.get(`${step.parentFrameId ?? 0}:${step.nodeId}`)
       if (pendingIndex !== undefined) hidden.add(pendingIndex)
@@ -604,7 +783,7 @@ export function substitutionModeSteps(trace: TraceStep[]): TraceStep[] {
     }
     const paramNodeIds = paramNodeIdsByFrame.get(step.frameId)
     if (paramNodeIds && (step.kind === 'exec' || (step.kind === 'eval' && paramNodeIds.has(step.nodeId)))) hidden.add(index)
-    if (step.closesFrameId !== null && step.closesFrameId !== undefined && paramNodeIdsByFrame.has(step.closesFrameId)) hidden.add(index)
+    if (step.closesFrameId !== null && step.closesFrameId !== undefined && paramNodeIdsByFrame.has(step.closesFrameId) && (returnShown.has(step.closesFrameId) || !returnNodeByFrame.has(step.closesFrameId))) hidden.add(index)
   })
   return trace.filter((_, index) => !hidden.has(index))
 }
@@ -957,10 +1136,20 @@ export function buildLocalsUpTo(trace: TraceStep[], uptoStep: number, frameId = 
   let locals: Record<string, string> = {}
   for (const step of trace) {
     if (step.step > uptoStep) break
-    if (step.frameId !== frameId) continue
+    if (step.frameId !== frameId) {
+      const changed = step.frameLocals?.[frameId]
+      if (changed) locals = changed
+      continue
+    }
     if (Object.keys(step.locals).length > 0) locals = step.locals
   }
   return locals
+}
+
+// The enclosing variables a call box lists after its own (P80), from its
+// call-enter step: {name: the function it belongs to}.
+export function enclosingVariables(trace: TraceStep[], frameId: number): Record<string, string> {
+  return trace.find((step) => step.kind === 'call-enter' && step.frameId === frameId)?.enclosing ?? {}
 }
 
 // Whether the module frame has a variable at any step: only then does the
@@ -1001,12 +1190,25 @@ export function globalDefinitionSource(
       if (node) { found = { path, node }; break }
     }
   }
-  const source = found ? sources[found.path] : undefined
-  if (!found || source === undefined || found.node.line === undefined) return null
-  const decorators = found.node.fields.decorator_list
-  const startLine = Math.min(found.node.line, ...(Array.isArray(decorators) ? decorators.map((item) => item.line ?? Infinity) : []))
-  const lines = source.split('\n').slice(startLine - 1, found.node.endLine ?? found.node.line)
-  return { path: found.path, text: lines.join('\n').replace(/\s+$/, '') }
+  return found ? definitionText(found.path, found.node, sources) : null
+}
+
+// A definition's text, its decorators included.
+function definitionText(path: string, node: AstNode, sources: Record<string, string>): { path: string; text: string } | null {
+  const source = sources[path]
+  if (source === undefined || node.line === undefined) return null
+  const decorators = node.fields.decorator_list
+  const startLine = Math.min(node.line, ...(Array.isArray(decorators) ? decorators.map((item) => item.line ?? Infinity) : []))
+  const lines = source.split('\n').slice(startLine - 1, node.endLine ?? node.line)
+  // A def inside a function, without the indent of its place.
+  const indent = Math.min(...lines.filter((line) => line.trim() !== '').map((line) => line.length - line.trimStart().length))
+  return { path, text: lines.map((line) => line.slice(Math.min(indent, line.length - line.trimStart().length))).join('\n').replace(/\s+$/, '') }
+}
+
+// The definition of the `def` at a node (a «Funktion f» object's, P85).
+export function definitionSourceAt(path: string, nodeId: number, nodeIndexByFile: Map<string, Map<number, AstNode>>, sources: Record<string, string>): { path: string; text: string } | null {
+  const node = nodeIndexByFile.get(path)?.get(nodeId)
+  return node && DEFINITION_TYPES.has(node.type) ? definitionText(path, node, sources) : null
 }
 
 // The texts the evaluation chain export needs, see buildEvaluationChain.
@@ -1155,7 +1357,7 @@ export function buildEvaluationChain(options: {
     let preset: Array<[number, string]>
     if (enter.shortForm) {
       clipId = enter.shortForm.returnNodeId
-      preset = enter.shortForm.paramValues
+      preset = enter.shortForm.paramValues.map(([nodeId, text]) => [nodeId, text])
     } else {
       const close = closeByFrame.get(frame.frameId)
       if (!close || close.returnNodeId === undefined) return null
@@ -1237,6 +1439,7 @@ export function oneStepFrameTrace(errorStep: TraceStep): TraceStep[] | null {
       label: `def ${frame.func}(...)`,
       nodeId: anchor.nodeId,
       locals: frame.locals,
+      enclosing: frame.enclosing,
       frameId: ONE_STEP_FIRST_FRAME_ID + index,
       parentFrameId: index === 0 ? 0 : ONE_STEP_FIRST_FRAME_ID + index - 1,
       funcDefNodeId: frame.funcDefNodeId,

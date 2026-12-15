@@ -3,9 +3,9 @@ library such as a course's parser.py, another project file or the standard
 library - is shown as "function@<origin>#<name>", and the trace's "functions"
 says what it does, not how: its signature, its docstring without the doctest
 examples (their ">>>" lines, "..." continuations and expected output), and
-where it comes from; never its body. The file's own functions stay
-"function" (their full definition is the UI's to show), also in a REPL
-input's trace.
+where it comes from; never its body. The file's own functions are
+"function#<n>" (P81; their full definition is the UI's to show), also in a
+REPL input's trace.
 
 Runs the runtime with CPython (no Pyodide needed):
     python3 -B scripts/check-runtime-functions.py
@@ -81,7 +81,7 @@ result = json.loads(captured(runtime["_glpython_trace_program"], main_path, sour
 expect("the file runs", result["error"], None)
 module = [step["locals"] for step in result["trace"] if step["frameId"] == 0 and step["locals"]][-1]
 parse_key, liste_key, sqrt_key = f"function@{library_path}#parse", f"function@{library_path}#ist_liste", "function@math#sqrt"
-expect("the footer's entries", module, {"parse": parse_key, "ist_liste": liste_key, "sqrt": sqrt_key, "auswerten": "function"})
+expect("the footer's entries", module, {"parse": parse_key, "ist_liste": liste_key, "sqrt": sqrt_key, "auswerten": "function#1"})
 functions = result.get("functions", {})
 expect("parse: signature, docstring without its examples, origin", functions.get(parse_key), {
     "name": "parse",
@@ -99,7 +99,7 @@ expect("only the imported functions", sorted(functions), sorted([parse_key, list
 # imported ones keep their origin - in the session's globals too (P61).
 captured(runtime["_glpython_run_project"], os.path.join(folder, "main.py"))
 result = json.loads(captured(runtime["_glpython_run_visual_repl"], 'auswerten(parse("2 + 3"))', json.dumps(sources), main_path))
-expect("a REPL input: the session's globals", (result.get("globals") or {}).get("locals"), {"parse": parse_key, "ist_liste": liste_key, "sqrt": sqrt_key, "auswerten": "function"})
+expect("a REPL input: the session's globals", (result.get("globals") or {}).get("locals"), {"parse": parse_key, "ist_liste": liste_key, "sqrt": sqrt_key, "auswerten": "function#1"})
 expect("a REPL input: the functions", sorted(result.get("functions", {})), sorted([parse_key, liste_key, sqrt_key]))
 
 if failures:

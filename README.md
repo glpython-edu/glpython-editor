@@ -254,6 +254,189 @@ scrolls as in `listTree` (root in the middle, hints at the edges, arrow keys).
 The steps come from `treeModeSteps`, the trees from `buildExpressionTree`
 (`src/treeMode.ts`); `npm run test:tree` checks them on traces of the runtime.
 
+### `global`, closures and `nonlocal` (P80)
+
+The visualizer gives the result of running the program here as well. In a
+function, `global n` makes `n = …` change the module's variable, and the
+globals footer shows the new value in that step. An inner function keeps the
+variables of the enclosing call it uses (Python's cells): every call of the
+enclosing function makes new ones, every call of the same closure shares them,
+and `nonlocal` assigns them. In «Ersetzung» their reads are replaced by their
+values, like a global's. In «Kasten» an inner function's box lists them after
+its own variables, each with **«aus <function>»** (`visualizerFromEnclosing`)
+in its row (`x 10  aus outer_function`), at their current values.
+`npm run test:runtime` (`check-runtime-scopes.py`) compares the programs'
+output with CPython's.
+
+### What real Python runs, and function values (P81)
+
+The visualizer never gives a different result from running the program. What
+it can't step through is run by real Python in one step, like a function
+evaluated in one step: a comprehension, a generator expression, a class body
+(and so its methods), an import, a generator function (`yield`). That code
+runs against the live variables, the module's and, in a function, the call's
+own and its cells, and what it changes is written back. So a method sees a
+global changed after the class was defined, and a function defined later.
+`match` and `with` have their own steps: real Python matches a case's pattern
+(or enters the `with`), the visualizer steps through the body, so `return`,
+`break` and `continue` in it work. Each case tried is a step at its pattern.
+`:=` is a step of its own. Defaults are evaluated once, when the `def` runs
+(`acc=[]`, `memo={}`). Positional-only and keyword-only parameters are bound
+as Python binds them. Decorators are applied (a decorator's call is evaluated
+in one step). F-strings apply conversions and format specs (`{x:.2f}`). A
+program Python's compiler refuses (`break` outside a loop) reports Python's
+`SyntaxError` and isn't run.
+
+A function value reads as its name everywhere the visualizer shows a value:
+`closure = inner_function`, and a variable row `closure inner_function`. The
+program's own output keeps Python's repr. Hovering over the name in the code
+or in a call box's row, or tapping it, opens a box (`#glp-function-peek`,
+strings `visualizerFunctionPeek…`): «Funktion `inner_function`, definiert in
+`outer_function`. Merkt sich: `x` = 10.» for a function defined inside
+another one, with the variables it keeps at the step's values, otherwise
+«Funktion `f`.» The name is dotted like every value that opens a box (P82).
+A function inside a list reads as its name too (`[f, len]`) and opens the
+same box, unless the list itself opens something (its full value, its tree).
+The box also opens in the trees and in the frames inside a one-step call's
+box. The globals footer keeps its own box (the definition, or what an
+imported function does), and a one-step call's box takes precedence. A
+generator function isn't listed under «Schritt für Schritt».
+
+**Arrows between scopes (P82).** A global read in a call gets an arrow from
+its entry in the footer to the name, as other reads do. A write to a global,
+or to an enclosing call's variable through `nonlocal`, gets the arrow of a
+local assignment, into the footer entry or into the row «count … aus
+make_counter». Every step looks the same however it is reached (forwards,
+backwards, the slider, first/last, another view): the arrows of a call's
+arguments no longer wait for its box to grow when the box is already there. `npm run test:runtime`
+(`check-runtime-python.py`) compares the programs' output with CPython's.
+
+### Objects with arrows (P83)
+
+«⋯ Optionen» has the checkbox **Objekte mit Pfeilen zeigen**
+(`visualizerObjectsOption`), below «Ausdrücke als Bäume auswerten». It is off
+by default and kept like the trees option (`glpython-visualizer-objects`); it
+works in «Kasten» and «Ersetzung», with or without trees, in the IDE and the
+embed. A program whose lines before its first statement include exactly
+
+```python
+# Visualizer: Objekte mit Pfeilen
+```
+
+starts with it ticked; the learner can still untick it. Changing it traces
+the program again (the request's `pointers`) and keeps the step.
+
+With it, lists, dicts, sets, instances of the program's own classes, cells,
+functions that keep cells (closures) or have a default value that is one
+of these objects, and the program's classes with such a class attribute
+are objects, drawn in a column «Objekte» right of the boxes, in the order
+they came (the view scrolls sideways where both don't fit). Each is a small
+box with its kind on top («Liste», «Dict», «Menge», the class, «Zelle»,
+«Funktion `inc`» with a row «Standardwert `acc` ●» per such default and
+then «Merkt sich: `count` ●» per cell, «Klasse `K`» with a row `items: ●`
+per such attribute, no methods) and its content: a list, dict or set in
+Python's notation (`[1, ●, 'a']`, `{'a': 1}`, `set()`, wrapping after a
+comma), an instance as `attribute: value` rows, a cell its value; what a step
+changed has the mark of a changed value. Hovering over (or tapping) a
+«Funktion» object opens its definition (its name dotted). Wherever a value
+is an object the step shows, a
+variable's row (also in the footer, in an object, in a one-step call's box)
+shows `●` in its place, and an enclosing variable's row
+`x ●  aus outer_function` points to the cell; in the code and the trees the
+value stays readable with `●` in front, and only the current line's `●` and
+a call box's header (`acc=●[1]`) get an arrow; a value whose object isn't
+shown in that step reads as without the option. An arrow from the code
+leaves its `●` straight up to an object higher up, down to one lower down,
+without crossing its line; one from the footer leaves it to the right and
+rises past the footer's other rows. Dots and their arrows are
+violet (`--glp-pointer`), the read and write arrows stay grey. Numbers,
+strings, tuples and other functions stay as they are.
+
+**An object is shown while a binder reaches it (P86)**: a global variable,
+a variable or parameter of a running call (the frames in a one-step call's
+box too), a cell, a function's default value or a class attribute,
+directly or through other objects (a tuple too). It is shown from the
+first step it is reachable in to the last, in between too, in the same
+place; when one goes, those below move up. The current expression is no
+binder: `[i]` and `xs + [i]` in `xs = xs + [i]` never show, so the loop
+shows one list, the current `xs`; a list a call returns and that is only
+printed goes with the call. What real Python binds (`match`, `with … as`, a
+class body, a comprehension, a `global` in a part it runs) counts from the
+first step recorded after it is written back. The rule follows only the references the arrows follow and
+nothing else (no `gc`, no reference counts): an object it shows is one
+Python still holds. The same objects in every view. The column shows at
+most 80 at a time; a row's `●` past them has no arrow.
+
+**Classes and changes in place (P87).** An instance of the program's class
+also shows each class attribute it reaches through its class and doesn't
+shadow (not functions, methods or `__` names), after its own rows, as
+`items: ●  aus Klasse K` (`aus Klasse Basis` for a base class's), its `●`
+pointing straight to the shared object; once the instance has its own
+attribute of that name, the row is its own. Hovering over (or tapping) an
+instance opens its class's source, the class name dotted. A step that
+changes a shown object in place (`xs.append(1)`, `xs[0] = 1`, `xs += [1]`,
+`del xs[0]`, `d['a'] = 1`, `k.n = 1`, a call in one step that does it) has a
+grey write arrow from where the current line makes the change (the call,
+the assignment's target) to the object's box, whose content has the mark
+of a changed value; reading it (`len(xs)`, `print(xs)`) has none. The
+runtime compares what each shown object holds itself before and after
+the step (`writes`, `writeNodeId`). An augmented assignment works in place
+as in Python, and `del` of an element, slice or attribute is a step of its
+own.
+
+**Instances in the code, arrows at the element (P88).** With the option,
+an instance whose Python text is only its address reads `(●: K)` on a line
+(a function kept as an object `(●: Funktion inc)`), inside a list or tuple
+too; one the step doesn't show reads `(K)`. A readable text stays (a
+dataclass `●P(x=1, y=2)`). A name or a chain of names, attributes and
+subscripts through an instance is one step to its value (`leute[1].wert`
+-> `7`) and none where it ends in an instance (`b = leute[0]` stays); a
+parameter holding one reads `p=●` in its box's header. The left side of an
+assignment stays as written (`k1.zaehler += 1`). A write arrow comes in the
+step before the change and ends at the element, entry or row that changes
+(or after the content, for a new one; at the box where the operation
+doesn't say); `+=` on an attribute or element also has a read arrow from
+the old value. A read of one element, entry or row (`xs[1]`, `d["a"]`,
+`k.n`) has a grey read arrow from it to the expression, in the step before
+its value is put in (P90: an arrow announces what the next step does, as a
+variable's row does for its name); a class called by its name reads its
+row `K`, as a function does.
+
+**Methods stepped through (P88).** With the option, a call written in the
+code of a method of the program's class (`k.add(3)`, `self.hilf(x)`,
+`super().__init__(x)`) opens its box like a function's, `self` first
+(`def add(self=●, x=3):`); a class call `K(5)` whose `__init__` is the
+program's opens `__init__`'s box on the new, still empty instance and then
+reads `(●: K)`. Calls Python makes itself (`__repr__` in `print`, `__eq__`,
+`__lt__` in `sorted`, properties) stay one step, and so do a decorated
+method, a generator, a class defined inside a function, a class whose
+methods need name mangling (`self.__x`) and one with a `__new__` or
+metaclass of its own. The class body still runs in real Python. A method
+chosen in «Schritt für Schritt» (`K.add`) runs in one step.
+
+**Names point, the code marks (P89).** With the option, a `●` in the code
+(a line, a tree, a call box's header such as `self=●` or `acc=●[1]`) has
+its arrow only while no variable on screen points to its object: the
+module's variables in the footer, the rows of the running calls' boxes
+and, through a «Zelle», the cell's value. Otherwise the `●` stays, without
+an arrow. A one-step call's box, the cells, «Merkt sich», «Standardwert»,
+class attributes and objects inside objects don't count: an object reached
+only through them keeps its arrow from the code.
+
+A list, dict, set or instance changed in place (`b.append(3)`, `xs[0] = 1`,
+in a call too) shows its new content in every row that shows it, in the
+step it changes (footer, call boxes, a one-step call's frames), marked as a
+changed value - with the option off too.
+
+The runtime (`_glpython_set_pointers`) gives every object a key
+(`object#<n>`), notes for each step what its binders reach, and once the
+trace is recorded (`_glpython_finish_objects`) gives each step the objects
+that came, changed or went (`objects`, `null` for one that goes),
+which object a value is (`valueObject`, `annotateObject`, a parameter's
+fifth entry) and puts the keys in the rows; `withObjectMarks` adds the `●`
+to the texts, and the → chain keeps the trace as traced (`chainTrace`).
+Display only: with the option off, nothing of it is computed.
+
 ### Functions in one step (P75)
 
 Every function the traced program defines is stepped through, unless the line
@@ -791,6 +974,7 @@ and monospace fonts, no web fonts). A host can override any of them:
 | `--glp-border` | decorative borders and separator lines |
 | `--glp-border-control` | borders of controls, call boxes in box mode |
 | `--glp-text`, `--glp-text-muted` | text and code; line numbers, step counter, secondary info, connector lines |
+| `--glp-pointer` | the objects' `●` and their arrows (P85) |
 | `--glp-accent`, `--glp-on-accent` | active mode, scrubber, focus, primary button; text on it |
 | `--glp-current`, `--glp-current-outline` | current subexpression and new value, current line; next step (dashed) |
 | `--glp-error`, `--glp-error-bg` | errors, failing tests, «Erhalten · Erwartet» |

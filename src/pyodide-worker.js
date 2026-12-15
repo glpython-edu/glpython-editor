@@ -124,8 +124,10 @@ self.requestInputFromMainThread = requestInputFromMainThread
 // The visualizer menu's choices for the next trace (P75): which of the
 // program's functions are stepped through ({name: true}) or evaluated in one
 // step ({name: false}), over what the source marks.
-function setStepChoices(pyodide, choices) {
+// And whether values that are objects are drawn with arrows (P83).
+function setStepChoices(pyodide, choices, pointers) {
   callPython(pyodide, '_glpython_set_step_choices', JSON.stringify(choices ?? {}))
+  callPython(pyodide, '_glpython_set_pointers', pointers === true)
 }
 
 // Output and values compared with what they were the first time, except
@@ -314,7 +316,7 @@ self.onmessage = async (event) => {
   if (event.data.type === 'run-visual-repl') {
     try {
       const pyodide = await getPyodide()
-      setStepChoices(pyodide, event.data.stepChoices)
+      setStepChoices(pyodide, event.data.stepChoices, event.data.pointers)
       // Nothing may have been run or visualized yet in this worker.
       if (!pyodide.FS.analyzePath('/gturtle.py').exists) pyodide.FS.writeFile('/gturtle.py', turtleModule)
       const fromTests = event.data.namespace === 'test'
@@ -335,7 +337,7 @@ self.onmessage = async (event) => {
     const entryId = event.data.id
     try {
       const pyodide = await getPyodide()
-      setStepChoices(pyodide, event.data.stepChoices)
+      setStepChoices(pyodide, event.data.stepChoices, event.data.pointers)
       const result = await replayReplEntry(pyodide, entryId)
       self.postMessage(result.note
         ? { type: 'repl-replay-note', id: entryId, note: result.note }
@@ -350,7 +352,7 @@ self.onmessage = async (event) => {
     try {
       const pyodide = await getPyodide()
       await mountProjectFiles(pyodide, event.data.project.files)
-      setStepChoices(pyodide, event.data.stepChoices)
+      setStepChoices(pyodide, event.data.stepChoices, event.data.pointers)
       const pythonPaths = Object.keys(event.data.project.files).filter((path) => path.endsWith('.py'))
       const resultJson = callPython(pyodide, '_glpython_run_visual', event.data.project.mainFile, JSON.stringify(pythonPaths))
       const result = JSON.parse(String(resultJson))
