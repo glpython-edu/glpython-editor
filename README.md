@@ -1043,6 +1043,57 @@ npm --silent --prefix ../glpython-editor run step-images -- --file auswerter.py 
   - `GLPYTHON_IDE_URL` points them at another IDE, e.g. a local `vite preview`
     of an IDE build.
 
+### IDE links, trees and published files in a course repo (P94)
+
+A course repo that has `glpython-editor` as a dev dependency calls three more
+commands of the package. They run in the course's directory (as `npm run`
+does), find the material in `materials/` and the IDE projects in
+`scripts/ide-links.json`, and write their messages in German.
+
+```json
+{
+  "scripts": {
+    "ide-links": "glpython-ide-links",
+    "ide-links:check": "glpython-ide-links --check",
+    "baeume": "glpython-trees",
+    "baeume:check": "glpython-trees --check",
+    "baeume:watch": "glpython-trees --watch",
+    "veroeffentlicht": "glpython-published"
+  },
+  "devDependencies": {
+    "glpython-editor": "github:glpython-edu/glpython-editor#v0.1.46"
+  }
+}
+```
+
+- **`glpython-ide-links`** rewrites every IDE link in the material whose
+  project's files changed.
+  - A link belongs to the project of the same name. The link has the format
+    of «IDE-Link kopieren» (P46: `?p=`, raw deflate, base64url); old
+    `?project=` links are read too.
+  - `--check` writes nothing and exits 1 if a link is outdated or its project
+    unknown.
+  - `--print "<project>"` prints one project's link.
+- **`glpython-trees`** draws every expression tree of the material as an SVG
+  (`renderTreeSvg`, the IDE's layout).
+  - A tree is a picture under `assets/baum/`, with the list in a LiaScript
+    comment right before it: `<!-- data-baum="['+', 2, ['*', 3, 4]]" -->`.
+    Marks follow `– markiert: `, separated by `;`, and `Wurzel` marks the
+    root.
+  - `--check` writes nothing and exits 1 if a picture is missing, outdated or
+    orphaned.
+  - `--prune` deletes orphaned pictures; `--watch` draws them again on every
+    change.
+- **`glpython-published`** compares each library the IDE links load from a
+  public GitHub repo (`raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>`)
+  with the course's own `<path>`, through the GitHub API. It exits 1 if one
+  differs or isn't published.
+  - `--repo <owner/name>` and `--branch <name>` keep only that repo's (and
+    branch's) libraries.
+- **Options of all three:** `--materials <dir>` and `--projects <file>` name
+  other places.
+- **Exit codes:** a wrong option is exit code 2.
+
 ## Development
 
 ```bash

@@ -37,6 +37,9 @@ jobs:
       # The static tree pictures (renderTreeSvg, glpython-tree) against their
       # snapshots, treeLayout's positions and CPython's repr, with that build.
       - run: npm run test:svg
+      # The course commands (glpython-ide-links, glpython-trees, glpython-published)
+      # on a fixture course, with that build.
+      - run: npm run test:course
       # The hints' wording in German and English, against that build.
       - run: npm run test:hints
       # The runtime under CPython: the visualizer's columns, docstrings,
