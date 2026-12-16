@@ -1,0 +1,13 @@
+[
+  {
+    "name": "Einheit 1: doppelt",
+    "mainFile": "doppelt.py",
+    "features": ["run", "repl", "visualize"],
+    "files": {
+      "doppelt.py": "code/doppelt.py"
+    },
+    "libraries": [
+      "https://raw.githubusercontent.com/glpython-edu/kurs/main/code/bibliothek.py"
+    ]
+  }
+]
